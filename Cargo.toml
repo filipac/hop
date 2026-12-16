@@ -1,0 +1,18 @@
+[package]
+name = "hop"
+version = "0.1.0"
+edition = "2021"
+description = "Point a Herd site at any git worktree of its repo, and set worktrees up to serve"
+publish = false
+
+[dependencies]
+anyhow = "1"
+crossterm = "0.28"
+libc = "0.2"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[profile.release]
+lto = "thin"
+strip = true
