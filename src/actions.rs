@@ -126,6 +126,20 @@ pub fn open(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Opens the worktree (its root, the repo) in the git client.
+pub fn git_app(app: &str, tree: &Tree) -> Result<()> {
+    let out = Command::new("open")
+        .arg("-a")
+        .arg(app)
+        .arg(&tree.root)
+        .output()
+        .context("cannot run open")?;
+    if !out.status.success() {
+        bail!("cannot open {} in {app}: {}", tilde(&tree.root), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
 /// An interactive shell in the tree's app folder; returns when it exits.
 pub fn shell(site: &Site, tree: &Tree) -> Result<()> {
     let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());

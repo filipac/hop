@@ -3,22 +3,69 @@ use crate::config::{tilde, Config, Site};
 use crate::herd;
 use crate::trees::{self, Info, Tree};
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::layout::Constraint::{Length, Min};
+use ratatui::layout::{Margin, Position};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Tabs};
 use ratatui::DefaultTerminal;
+use std::io::stdout;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub fn run(cfg: Config) -> Result<()> {
     let mut term = ratatui::init();
+    execute!(stdout(), EnableMouseCapture)?;
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(stdout(), DisableMouseCapture);
+        hook(info);
+    }));
     let res = App::new(cfg).run(&mut term);
+    let _ = execute!(stdout(), DisableMouseCapture);
     ratatui::restore();
     res
 }
+
+/// Everything a key or a click on the bottom bar can do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Act {
+    Switch,
+    Main,
+    Setup,
+    Env,
+    Deps,
+    Build,
+    Open,
+    OpenLocal,
+    GitApp,
+    Shell,
+    Refresh,
+    NextSite,
+    Quit,
+}
+
+/// The bottom bar: key, label, action. Each item is also a button.
+const BAR: &[(&str, &str, Act)] = &[
+    ("⏎", "switch", Act::Switch),
+    ("m", "main", Act::Main),
+    ("s", "setup", Act::Setup),
+    ("e", "env", Act::Env),
+    ("d", "deps", Act::Deps),
+    ("b", "build", Act::Build),
+    ("o", "open", Act::Open),
+    ("O", ".test", Act::OpenLocal),
+    ("f", "", Act::GitApp), // label: the git app's name
+    ("t", "shell", Act::Shell),
+    ("r", "refresh", Act::Refresh),
+    ("⇥", "site", Act::NextSite),
+    ("q", "quit", Act::Quit),
+];
 
 struct Entry {
     tree: Tree,
@@ -26,15 +73,26 @@ struct Entry {
     app: Option<PathBuf>, // canonical, to compare with the link target
 }
 
+/// Where things were drawn in the last frame, for mouse clicks.
+#[derive(Default)]
+struct Hits {
+    tabs: Vec<(Rect, usize)>,
+    rows: Rect,
+    bar: Vec<(Rect, Act)>,
+}
+
 struct App {
     cfg: Config,
     site: usize,
     rows: Vec<Entry>,
     sel: usize,
+    offset: usize,
     target: Option<PathBuf>,
     active: Option<usize>,
     error: Option<String>,
     msg: (String, Color),
+    hits: Hits,
+    last_click: Option<(usize, Instant)>,
     quit: bool,
 }
 
@@ -45,10 +103,13 @@ impl App {
             site: 0,
             rows: vec![],
             sel: 0,
+            offset: 0,
             target: None,
             active: None,
             error: None,
-            msg: (String::new(), Color::Reset),
+            msg: ("double-click a tree to switch to it".into(), Color::DarkGray),
+            hits: Hits::default(),
+            last_click: None,
             quit: false,
         }
     }
@@ -98,10 +159,10 @@ impl App {
         while !self.quit {
             term.draw(|f| self.draw(f))?;
             if event::poll(Duration::from_millis(500))? {
-                if let Event::Key(k) = event::read()? {
-                    if k.kind == KeyEventKind::Press {
-                        self.key(k, term)?;
-                    }
+                match event::read()? {
+                    Event::Key(k) if k.kind == KeyEventKind::Press => self.key(k, term)?,
+                    Event::Mouse(m) => self.mouse(m, term)?,
+                    _ => {}
                 }
             }
             if last.elapsed() >= Duration::from_secs(2) {
@@ -117,6 +178,7 @@ impl App {
             self.site = i;
             self.rows.clear();
             self.sel = 0;
+            self.offset = 0;
             self.msg = (String::new(), Color::Reset);
             self.load();
         }
@@ -125,33 +187,104 @@ impl App {
     fn key(&mut self, k: KeyEvent, term: &mut DefaultTerminal) -> Result<()> {
         let n = self.rows.len();
         let sites = self.cfg.sites.len();
-        match k.code {
-            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
-            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
-            KeyCode::Down | KeyCode::Char('j') if n > 0 => self.sel = (self.sel + 1) % n,
-            KeyCode::Up | KeyCode::Char('k') if n > 0 => self.sel = (self.sel + n - 1) % n,
-            KeyCode::Home | KeyCode::Char('g') => self.sel = 0,
-            KeyCode::End | KeyCode::Char('G') => self.sel = n.saturating_sub(1),
-            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => self.set_site((self.site + 1) % sites),
-            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
-                self.set_site((self.site + sites - 1) % sites)
+        let act = match k.code {
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => Act::Quit,
+            KeyCode::Char('q') | KeyCode::Esc => Act::Quit,
+            KeyCode::Enter => Act::Switch,
+            KeyCode::Char('m') => Act::Main,
+            KeyCode::Char('s') => Act::Setup,
+            KeyCode::Char('e') => Act::Env,
+            KeyCode::Char('d') => Act::Deps,
+            KeyCode::Char('b') => Act::Build,
+            KeyCode::Char('o') => Act::Open,
+            KeyCode::Char('O') => Act::OpenLocal,
+            KeyCode::Char('f') => Act::GitApp,
+            KeyCode::Char('t') => Act::Shell,
+            KeyCode::Char('r') => Act::Refresh,
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => Act::NextSite,
+            KeyCode::Down | KeyCode::Char('j') if n > 0 => {
+                self.sel = (self.sel + 1) % n;
+                return Ok(());
             }
-            KeyCode::Char(c @ '1'..='9') => self.set_site(c as usize - '1' as usize),
-            KeyCode::Char('r') => {
+            KeyCode::Up | KeyCode::Char('k') if n > 0 => {
+                self.sel = (self.sel + n - 1) % n;
+                return Ok(());
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.sel = 0;
+                return Ok(());
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.sel = n.saturating_sub(1);
+                return Ok(());
+            }
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                self.set_site((self.site + sites - 1) % sites);
+                return Ok(());
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                self.set_site(c as usize - '1' as usize);
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        self.act(act, term)
+    }
+
+    /// Wheel moves the selection; a click selects a tree, a double-click switches to it;
+    /// clicks on a site tab or a bottom-bar item do what their key does.
+    fn mouse(&mut self, m: MouseEvent, term: &mut DefaultTerminal) -> Result<()> {
+        let n = self.rows.len();
+        let pos = Position::new(m.column, m.row);
+        match m.kind {
+            MouseEventKind::ScrollDown if n > 0 => self.sel = (self.sel + 1).min(n - 1),
+            MouseEventKind::ScrollUp => self.sel = self.sel.saturating_sub(1),
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(&(_, i)) = self.hits.tabs.iter().find(|(r, _)| r.contains(pos)) {
+                    self.set_site(i);
+                } else if let Some(&(_, a)) = self.hits.bar.iter().find(|(r, _)| r.contains(pos)) {
+                    return self.act(a, term);
+                } else if self.hits.rows.contains(pos) {
+                    let i = self.offset + (m.row - self.hits.rows.y) as usize;
+                    if i < n {
+                        let double = self
+                            .last_click
+                            .is_some_and(|(j, t)| j == i && t.elapsed() < Duration::from_millis(450));
+                        self.sel = i;
+                        if double {
+                            self.last_click = None;
+                            self.switch(i);
+                        } else {
+                            self.last_click = Some((i, Instant::now()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn act(&mut self, a: Act, term: &mut DefaultTerminal) -> Result<()> {
+        let sites = self.cfg.sites.len();
+        match a {
+            Act::Quit => self.quit = true,
+            Act::NextSite => self.set_site((self.site + 1) % sites),
+            Act::Refresh => {
                 self.load();
                 self.msg = ("refreshed".into(), Color::DarkGray);
             }
-            KeyCode::Char('o') => self.open(self.site().open_url(&self.cfg.tld)),
-            KeyCode::Char('O') => self.open(self.site().local_url(&self.cfg.tld)),
-            _ if n == 0 => {}
-            KeyCode::Enter => self.switch(self.sel),
-            KeyCode::Char('m') => {
+            Act::Open => self.open(self.site().open_url(&self.cfg.tld)),
+            Act::OpenLocal => self.open(self.site().local_url(&self.cfg.tld)),
+            _ if self.rows.is_empty() => {}
+            Act::Switch => self.switch(self.sel),
+            Act::Main => {
                 if let Some(i) = self.rows.iter().position(|r| r.tree.is_main) {
                     self.sel = i;
                     self.switch(i);
                 }
             }
-            KeyCode::Char('e') => {
+            Act::Env => {
                 let site = self.site();
                 let tree = &self.rows[self.sel].tree;
                 let res = self.main().and_then(|main| actions::env(&site, &main, tree));
@@ -161,11 +294,17 @@ impl App {
                 };
                 self.load();
             }
-            KeyCode::Char('d') => self.with_tree(term, true, actions::deps)?,
-            KeyCode::Char('b') => self.with_tree(term, true, |site, _, tree| actions::build(site, tree))?,
-            KeyCode::Char('s') => self.with_tree(term, true, actions::setup)?,
-            KeyCode::Char('t') => self.with_tree(term, false, |site, _, tree| actions::shell(site, tree))?,
-            _ => {}
+            Act::Deps => self.with_tree(term, true, actions::deps)?,
+            Act::Build => self.with_tree(term, true, |site, _, tree| actions::build(site, tree))?,
+            Act::Setup => self.with_tree(term, true, actions::setup)?,
+            Act::Shell => self.with_tree(term, false, |site, _, tree| actions::shell(site, tree))?,
+            Act::GitApp => {
+                let tree = &self.rows[self.sel].tree;
+                self.msg = match actions::git_app(&self.cfg.git_app, tree) {
+                    Ok(()) => (format!("opened {} in {}", tree.label(), self.cfg.git_app), Color::DarkGray),
+                    Err(e) => (format!("{e:#}"), Color::Red),
+                };
+            }
         }
         Ok(())
     }
@@ -215,7 +354,7 @@ impl App {
         let tree = self.rows[self.sel].tree.clone();
         let main = self.main();
         disable_raw_mode()?;
-        execute!(std::io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show)?;
+        execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen, crossterm::cursor::Show)?;
         let res = main.and_then(|main| f(&site, &main, &tree));
         if wait {
             match &res {
@@ -226,7 +365,7 @@ impl App {
             let _ = std::io::stdin().read_line(&mut s);
         }
         enable_raw_mode()?;
-        execute!(std::io::stdout(), EnterAlternateScreen)?;
+        execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)?;
         term.clear()?;
         self.msg = match res {
             Ok(()) if wait => (format!("{}: done", tree.label()), Color::Green),
@@ -237,7 +376,7 @@ impl App {
         Ok(())
     }
 
-    fn draw(&self, f: &mut Frame) {
+    fn draw(&mut self, f: &mut Frame) {
         let site = self.site();
         let [top, link, list, detail, msg, help] =
             Layout::vertical([Length(1), Length(2), Min(5), Length(4), Length(1), Length(1)]).areas(f.area());
@@ -247,6 +386,13 @@ impl App {
         f.render_widget(Span::styled(" hop", Style::new().bold().fg(Color::Cyan)), name);
         let titles: Vec<String> =
             self.cfg.sites.iter().enumerate().map(|(i, s)| format!(" {} {} ", i + 1, s.name)).collect();
+        self.hits.tabs.clear();
+        let mut x = tabs.x;
+        for (i, t) in titles.iter().enumerate() {
+            let w = Span::raw(t.as_str()).width() as u16;
+            self.hits.tabs.push((Rect::new(x, tabs.y, w, 1).intersection(tabs), i));
+            x = x.saturating_add(w + 1); // + the " " divider
+        }
         f.render_widget(
             Tabs::new(titles)
                 .select(self.site)
@@ -280,8 +426,11 @@ impl App {
 
         // Worktrees
         let block = Block::bordered().title(" worktrees ").border_style(Style::new().fg(Color::DarkGray));
+        let inner = list.inner(Margin::new(1, 1));
+        self.hits.rows = Rect { y: inner.y + 1, height: inner.height.saturating_sub(1), ..inner };
         if let Some(err) = &self.error {
             f.render_widget(Paragraph::new(err.as_str()).fg(Color::Red).block(block), list);
+            self.hits.rows = Rect::default();
         } else {
             let flag = |v: Option<bool>| match v {
                 Some(true) => Cell::from(" ✓").fg(Color::Green),
@@ -322,8 +471,9 @@ impl App {
                 .column_spacing(1)
                 .row_highlight_style(Style::new().bg(Color::Rgb(45, 50, 62)))
                 .highlight_symbol("› ");
-            let mut state = TableState::default().with_selected(Some(self.sel));
+            let mut state = TableState::new().with_offset(self.offset).with_selected(Some(self.sel));
             f.render_stateful_widget(table, list, &mut state);
+            self.offset = state.offset();
         }
 
         // Selected tree
@@ -349,25 +499,21 @@ impl App {
 
         f.render_widget(Span::styled(format!(" {}", self.msg.0), Style::new().fg(self.msg.1)), msg);
 
-        let keys = [
-            ("⏎", "switch"),
-            ("m", "main"),
-            ("s", "setup"),
-            ("e", "env"),
-            ("d", "deps"),
-            ("b", "build"),
-            ("o/O", "open url/.test"),
-            ("t", "shell"),
-            ("r", "refresh"),
-            ("⇥", "site"),
-            ("q", "quit"),
-        ];
-        let spans: Vec<Span> = keys
-            .iter()
-            .flat_map(|(k, v)| {
-                [Span::styled(format!(" {k} "), Style::new().fg(Color::Cyan).bold()), Span::styled(*v, dim)]
-            })
-            .collect();
+        // Bottom bar: every item is a button
+        let git_app = self.cfg.git_app.to_lowercase();
+        let mut spans = vec![];
+        self.hits.bar.clear();
+        let mut x = help.x;
+        for &(k, label, act) in BAR {
+            let label = if act == Act::GitApp { git_app.as_str() } else { label };
+            let key = Span::styled(format!(" {k} "), Style::new().fg(Color::Cyan).bold());
+            let text = Span::styled(label, dim);
+            let w = (key.width() + text.width()) as u16;
+            self.hits.bar.push((Rect::new(x, help.y, w, 1).intersection(help), act));
+            x = x.saturating_add(w);
+            spans.push(key);
+            spans.push(text);
+        }
         f.render_widget(Line::from(spans), help);
     }
 }

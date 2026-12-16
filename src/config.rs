@@ -31,6 +31,9 @@ pub struct Config {
     pub reload_fpm: bool,
     #[serde(default = "default_tld")]
     pub tld: String,
+    /// The git client `f` / `hop fork` opens a worktree in (`open -a <git_app> <worktree>`).
+    #[serde(default = "default_git_app")]
+    pub git_app: String,
     #[serde(rename = "site", default)]
     pub sites: Vec<Site>,
 }
@@ -64,6 +67,9 @@ fn default_pids() -> String {
 }
 fn default_tld() -> String {
     "test".into()
+}
+fn default_git_app() -> String {
+    "Fork".into()
 }
 fn yes() -> bool {
     true

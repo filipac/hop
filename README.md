@@ -14,7 +14,7 @@ If your agents work in worktrees and you test in the browser through a fixed hos
 │› ● feature-checkout       agent/checkout-redesign    ✓   ✓      ✓    ✓    3    20 minutes  │
 │    fix-invoices           agent/fix-invoices         ✗   ✗      ✗    ✗    –    1 day       │
 └────────────────────────────────────────────────────────────────────────────────────┘
- ⏎ switch m main s setup e env d deps b build o/O open url/.test t shell r refresh ⇥ site q quit
+ ⏎ switch m main s setup e env d deps b build o/O open url/.test f fork t shell r refresh ⇥ site q quit
 ```
 
 ## How it works
@@ -58,6 +58,7 @@ herd_sites = "~/Library/Application Support/Herd/config/valet/Sites"
 herd_pids  = "~/Library/Application Support/Herd/.pid"
 reload_fpm = true
 tld        = "test"
+git_app    = "Fork"   # the app `f` / `hop fork` opens a worktree in (open -a <git_app>), e.g. "Tower"
 ```
 
 The site has to be linked once (`herd link shop`). After that, `hop` re-points it.
@@ -77,6 +78,7 @@ hop env   [site] [tree]  # copy the gitignored config from the main tree (never 
 hop deps  [site] [tree]  # clone vendor/node_modules from the main tree, then install
 hop build [site] [tree]  # build assets
 hop shell [site] [tree]  # shell in the tree's app folder
+hop fork  [site] [tree]  # open the worktree in your git client (key `f` in the TUI)
 hop path  [site]         # the folder the site serves now
 hop open  [site]         # open the site's url
 ```

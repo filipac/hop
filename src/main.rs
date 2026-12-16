@@ -23,6 +23,7 @@ hop: point a Herd site at any git worktree of its repo
   hop deps  [site] [tree]   clone vendor/node_modules from the main tree, then install
   hop build [site] [tree]   build assets
   hop shell [site] [tree]   open a shell in the tree's app folder
+  hop fork  [site] [tree]   open the worktree in your git client (git_app, default Fork)
   hop path  [site] [tree]   print the folder the site serves (or the tree's)
   hop open  [site]          open the site's url
 
@@ -76,7 +77,7 @@ fn run() -> Result<()> {
             let (site, trees, i) = here(&cfg)?;
             switch_cli(&cfg, site, &trees, i, setup_first)
         }
-        [cmd @ ("setup" | "env" | "deps" | "build" | "shell" | "path" | "open"), rest @ ..] => {
+        [cmd @ ("setup" | "env" | "deps" | "build" | "shell" | "fork" | "path" | "open"), rest @ ..] => {
             helper(&cfg, cmd, rest)
         }
         [site] => print_site(&cfg, cfg.site(site)?),
@@ -212,6 +213,7 @@ fn helper(cfg: &Config, cmd: &str, rest: &[&str]) -> Result<()> {
     match cmd {
         "path" => println!("{}", tree.app(site)?.display()),
         "shell" => actions::shell(site, tree)?,
+        "fork" => actions::git_app(&cfg.git_app, tree)?,
         "build" => actions::build(site, tree)?,
         "deps" => actions::deps(site, main_tree(&trees)?, tree)?,
         "setup" => actions::setup(site, main_tree(&trees)?, tree)?,
