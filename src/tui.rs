@@ -50,6 +50,8 @@ enum Act {
     GitApp,
     Shell,
     New,
+    Clone,
+    Untracked,
     Add,
     Remove,
     Open,
@@ -69,6 +71,7 @@ const BAR: [&[(&str, &str, Act)]; 2] = [
         ("e", "env", Act::Env),
         ("d", "deps", Act::Deps),
         ("b", "build", Act::Build),
+        ("u", "untracked", Act::Untracked),
         ("i", "own db", Act::Isolate),
         ("I", "share db", Act::Share),
         ("f", "", Act::GitApp), // label: the git app's name
@@ -76,11 +79,12 @@ const BAR: [&[(&str, &str, Act)]; 2] = [
     ],
     &[
         ("n", "new tree", Act::New),
+        ("c", "clone tree", Act::Clone),
         ("a", "add site", Act::Add),
-        ("x", "remove tree", Act::Remove),
+        ("x", "remove", Act::Remove),
         ("o", "open", Act::Open),
         ("O", ".test", Act::OpenLocal),
-        ("X", "drop orphan dbs", Act::DropOrphans),
+        ("X", "drop orphans", Act::DropOrphans),
         ("r", "refresh", Act::Refresh),
         ("⇥", "site", Act::NextSite),
         ("q", "quit", Act::Quit),
@@ -114,7 +118,8 @@ enum Pending {
 
 enum Modal {
     Confirm { text: String, then: Pending },
-    Input { value: String },
+    /// Branch name for a new worktree; `clone` copies untracked files instead of setup.
+    Input { value: String, clone: bool },
     /// The add-a-site form: name, repo, app, url, install, build.
     Add { draft: Box<Draft>, fields: Vec<String>, focus: usize, error: Option<String> },
 }
@@ -327,6 +332,8 @@ impl App {
             KeyCode::Char('f') => Act::GitApp,
             KeyCode::Char('t') => Act::Shell,
             KeyCode::Char('n') => Act::New,
+            KeyCode::Char('c') => Act::Clone,
+            KeyCode::Char('u') => Act::Untracked,
             KeyCode::Char('a') => Act::Add,
             KeyCode::Char('x') | KeyCode::Delete => Act::Remove,
             KeyCode::Char('o') => Act::Open,
@@ -387,7 +394,7 @@ impl App {
                 KeyCode::Char(c) => fields[*focus].push(c),
                 _ => {}
             },
-            Some(Modal::Input { value }) => match k.code {
+            Some(Modal::Input { value, .. }) => match k.code {
                 KeyCode::Esc => {
                     self.modal = None;
                     self.msg = ("cancelled".into(), Color::DarkGray);
@@ -464,7 +471,8 @@ impl App {
             }
             Act::Open => self.open(self.site().open_url(&self.cfg.tld)),
             Act::OpenLocal => self.open(self.site().local_url(&self.cfg.tld)),
-            Act::New => self.modal = Some(Modal::Input { value: String::new() }),
+            Act::New => self.modal = Some(Modal::Input { value: String::new(), clone: false }),
+            Act::Clone => self.modal = Some(Modal::Input { value: String::new(), clone: true }),
             Act::Add => {
                 let cwd = std::env::current_dir().unwrap_or_default();
                 let (draft, error) = match detect::detect(&self.cfg, &cwd) {
@@ -541,6 +549,16 @@ impl App {
                 self.load();
             }
             Act::Deps => self.with_tree(term, true, actions::deps)?,
+            Act::Untracked => {
+                if self.rows[self.sel].tree.is_main {
+                    self.msg = ("that is the main checkout; select a worktree".into(), Color::Yellow);
+                } else {
+                    self.with_tree(term, true, |site, main, tree| {
+                        println!("{}", actions::copy_untracked(site, main, tree, false)?);
+                        Ok(())
+                    })?
+                }
+            }
             Act::Build => self.with_tree(term, true, |site, _, tree| actions::build(site, tree))?,
             Act::Setup => self.with_tree(term, true, actions::setup)?,
             Act::Shell => self.with_tree(term, false, |site, _, tree| actions::shell(site, tree))?,
@@ -660,7 +678,7 @@ impl App {
                     self.modal = Some(Modal::Add { draft, fields, focus, error: Some(format!("{e:#}")) });
                 }
             },
-            Some(Modal::Input { value }) => {
+            Some(Modal::Input { value, clone }) => {
                 let site = self.site();
                 let branch = value.trim().to_string();
                 if branch.is_empty() {
@@ -671,7 +689,12 @@ impl App {
                     let tree = actions::new_tree(&site, &branch, None)?;
                     let trees = trees::list(&site)?;
                     let main = trees.iter().find(|t| t.is_main).context("no main worktree")?;
-                    actions::setup(&site, main, &tree)?;
+                    let tree = trees.iter().find(|t| t.root == tree.root).unwrap_or(&tree);
+                    if clone {
+                        println!("{}", actions::copy_untracked(&site, main, tree, false)?);
+                    } else {
+                        actions::setup(&site, main, tree)?;
+                    }
                     Ok(format!("{} is ready: ⏎ serves it, i gives it its own database", tree.label()))
                 })?;
             }
@@ -993,11 +1016,16 @@ impl App {
         let (title, body, yes, no) = match modal {
             Modal::Confirm { text, .. } => (" confirm ".to_string(), text.clone(), " y  yes ", " n  no "),
             Modal::Add { .. } => unreachable!(),
-            Modal::Input { value } => {
+            Modal::Input { value, clone } => {
                 let base = actions::default_base(&site).unwrap_or_else(|| "HEAD".into());
+                let then = if *clone {
+                    "then copies every gitignored file of the main checkout into it\n(vendor, node_modules, .env, storage…), so it needs no setup"
+                } else {
+                    "then gets set up (config, dependencies, build)"
+                };
                 (
-                    format!(" new {} worktree ", site.name),
-                    format!("branch: {value}█\n\nstarts from {base}, then gets set up (config, dependencies, build)"),
+                    format!(" {} {} worktree ", if *clone { "clone a" } else { "new" }, site.name),
+                    format!("branch: {value}█\n\nstarts from {base}, {then}"),
                     " ⏎  create ",
                     " esc  cancel ",
                 )
@@ -1005,7 +1033,9 @@ impl App {
         };
         let area = f.area();
         let width = area.width.saturating_sub(4).min(76);
-        let lines = body.lines().count() as u16;
+        // Count wrapped lines too, so the text never pushes into the buttons.
+        let inner_w = width.saturating_sub(2).max(1) as usize;
+        let lines: u16 = body.lines().map(|l| Span::raw(l).width().max(1).div_ceil(inner_w) as u16).sum();
         let height = (lines + 4).min(area.height);
         let r = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height.saturating_sub(height)) / 2, width, height);
         f.render_widget(Clear, r);

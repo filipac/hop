@@ -14,8 +14,8 @@ If your agents work in worktrees and you test in the browser through a fixed hos
 │› ● feature-checkout   agent/checkout-redesign    ✓   ✓      ✓    ✓    own   3    20 minutes  │
 │    fix-invoices       agent/fix-invoices         ✗   ✗      ✗    ✗    –     –    1 day       │
 └─────────────────────────────────────────────────────────────────────────────────────────┘
- ⏎ switch m main s setup e env d deps b build i own db I share db f fork t shell
- n new tree a add site x remove tree o open O .test X drop orphan dbs r refresh ⇥ site q quit
+ ⏎ switch m main s setup e env d deps b build u untracked i own db I share db f fork t shell
+ n new tree c clone tree a add site x remove o open O .test X drop orphans r refresh ⇥ site q quit
 ```
 
 The TUI opens on the site and worktree of the folder you start it in. It works with the mouse too: the wheel scrolls, a double-click switches, and the tabs and every bottom-bar item are buttons.
@@ -98,6 +98,8 @@ hop ls                   # what every site serves, and what each worktree is mis
 
 hop new shop fix-login -i --switch   # new worktree on a new branch, set up, own database, served
 hop rm  shop fix-login               # remove it (branch kept), drop its database, serve main if it was served
+hop clone blog redesign --switch     # new worktree + a copy of every gitignored file of main, no setup needed
+hop untracked [site] [tree]          # the same copy into an existing worktree (--all: untracked files too)
 
 hop setup [site] [tree]  # copy config + clone/install dependencies + build assets
 hop env   [site] [tree]  # copy the gitignored config from the main tree (never overwrites)
@@ -117,6 +119,14 @@ hop doctor  [site]          # links, setup, databases; offers to drop databases 
 Tree names match on the worktree folder or the branch. An exact match beats a suffix, a suffix beats a prefix, and a prefix beats a substring, so `925` picks `app-925` over `app-925-staging`. Without a tree, helpers use the worktree you are in, or else the one the site serves.
 
 `deps` starts by cloning `vendor` and `node_modules` from the main tree with `clonefile(2)`. That is copy-on-write, so 600 MB of `node_modules` clones in a third of a second and takes no extra disk space. The install that follows only has to reconcile what the branch changed. They are real copies, not symlinks, so the autoloader points at the worktree's own code.
+
+### Sites hop has no recipe for
+
+`hop clone` (or `c`) makes the worktree and then copies every gitignored path of the main checkout into it: `vendor/`, `node_modules/`, `.env`, `storage/`, built assets, whatever the site needs. A Statamic or WordPress site runs as is, without hop knowing its setup. The copies are APFS clones, so even large folders copy in a moment and take no extra disk. It does not overwrite what the new worktree already has.
+
+- Untracked files that are not ignored are usually work in progress, so they stay behind unless you pass `--all`.
+- Worktrees inside the main checkout (`.claude/worktrees/…`) are skipped.
+- A symlink is copied as a link. One that points into the main checkout by absolute path (`public/storage` from `artisan storage:link`) is re-pointed into the new worktree.
 
 After `build`, `deps` or `setup`, hop lists the files the command changed in the worktree (a build that rewrites committed assets, say), so they don't get committed by accident.
 

@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 extern "C" {
@@ -20,6 +20,11 @@ extern "C" {
 fn clone_path(src: &Path, dst: &Path) -> Result<()> {
     if let Some(p) = dst.parent() {
         std::fs::create_dir_all(p)?;
+    }
+    // A link is copied as a link (clonefile would follow it).
+    if src.symlink_metadata()?.file_type().is_symlink() {
+        std::os::unix::fs::symlink(std::fs::read_link(src)?, dst)?;
+        return Ok(());
     }
     let s = CString::new(src.as_os_str().as_bytes())?;
     let d = CString::new(dst.as_os_str().as_bytes())?;
@@ -61,6 +66,107 @@ pub fn copy_one(rel: &str, main: &Path, app: &Path) -> Result<()> {
         clone_path(&src, &dst).with_context(|| format!("copying {rel} from the main tree"))?;
     }
     Ok(())
+}
+
+/// Every path git ignores in the main checkout (with `all`, other untracked paths too),
+/// a wholly ignored folder as one entry (`vendor/`), relative to the checkout root.
+fn untracked_paths(main: &Path, all: bool) -> Result<Vec<String>> {
+    let mut args = vec!["ls-files", "--others", "--exclude-standard", "--directory", "-z"];
+    let mut paths: Vec<String> = vec![];
+    if all {
+        let out = trees::git(main, &args)?;
+        paths.extend(out.split('\0').filter(|p| !p.is_empty()).map(String::from));
+    }
+    args.insert(2, "--ignored");
+    let out = trees::git(main, &args)?;
+    paths.extend(out.split('\0').filter(|p| !p.is_empty()).map(String::from));
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Copies every gitignored path of the main checkout into the tree (APFS clones), so a site
+/// runs without hop knowing its setup: vendor, node_modules, .env, storage, built assets…
+/// Skips what the tree already has and anything that is or holds another worktree. A link
+/// that points into the main checkout by absolute path is re-pointed into the tree.
+pub fn copy_untracked(site: &Site, main: &Tree, tree: &Tree, all: bool) -> Result<String> {
+    if tree.is_main {
+        bail!("{} is the main checkout", tree.label());
+    }
+    let main_root = trees::canon(&main.root);
+    let root = trees::canon(&tree.root);
+    let others: Vec<PathBuf> =
+        trees::list(site)?.iter().map(|t| trees::canon(&t.root)).filter(|r| *r != main_root).collect();
+    let mut copied: Vec<String> = vec![];
+    let mut kept: Vec<PathBuf> = vec![];
+
+    fn walk(
+        rel: &Path,
+        main_root: &Path,
+        root: &Path,
+        others: &[PathBuf],
+        copied: &mut Vec<String>,
+        kept: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        let src = main_root.join(rel);
+        if others.iter().any(|o| src.starts_with(o)) {
+            return Ok(());
+        }
+        if src.is_dir() && others.iter().any(|o| o.starts_with(&src)) {
+            // A folder that holds a worktree (.claude/worktrees, say): go in, around it.
+            let mut kids: Vec<_> = std::fs::read_dir(&src)?.flatten().map(|e| e.file_name()).collect();
+            kids.sort();
+            for k in kids {
+                walk(&rel.join(k), main_root, root, others, copied, kept)?;
+            }
+            return Ok(());
+        }
+        let dst = root.join(rel);
+        if dst.symlink_metadata().is_ok() {
+            kept.push(rel.to_path_buf());
+            return Ok(());
+        }
+        let meta = src.symlink_metadata()?;
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&src)?;
+            let target = match target.strip_prefix(main_root) {
+                Ok(inside) if target.is_absolute() => root.join(inside),
+                _ => target,
+            };
+            if let Some(p) = dst.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::os::unix::fs::symlink(target, &dst)?;
+        } else {
+            clone_path(&src, &dst).with_context(|| format!("copying {}", rel.display()))?;
+        }
+        copied.push(format!("{}{}", rel.display(), if meta.is_dir() { "/" } else { "" }));
+        Ok(())
+    }
+
+    for rel in untracked_paths(&main_root, all)? {
+        let rel = PathBuf::from(rel.trim_end_matches('/'));
+        // git can list a folder and also paths inside it; the folder's copy has those.
+        let inside = |p: &Path| rel != p && rel.starts_with(p);
+        if copied.iter().any(|c| c.ends_with('/') && inside(Path::new(c.trim_end_matches('/'))))
+            || kept.iter().any(|k| inside(k))
+        {
+            continue;
+        }
+        walk(&rel, &main_root, &root, &others, &mut copied, &mut kept)?;
+    }
+    let mut summary = format!("copied {} path(s) from the main checkout", copied.len());
+    if !kept.is_empty() {
+        summary += &format!(", kept {} the tree already had", kept.len());
+    }
+    let shown: Vec<&str> = copied.iter().take(12).map(String::as_str).collect();
+    if !shown.is_empty() {
+        summary += &format!(": {}", shown.join(", "));
+        if copied.len() > shown.len() {
+            summary += &format!(" and {} more", copied.len() - shown.len());
+        }
+    }
+    Ok(summary)
 }
 
 /// Copies the gitignored config (`copy`: .env and friends) from the main tree.

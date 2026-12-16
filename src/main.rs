@@ -26,6 +26,11 @@ hop: point a Herd site at any git worktree of its repo
                             folder, Herd link, install/build commands and database keys
   hop new <site> <branch>   make a worktree on a new branch and set it up
                             (--from <base>, --no-setup, -i own database, --switch)
+  hop clone <site> <branch> make a worktree and copy every gitignored file of the main
+                            checkout into it (vendor, node_modules, .env, storage…) instead
+                            of running setup: for sites hop has no recipe for. --all also
+                            copies untracked files that are not ignored; -i, --switch, --from
+  hop untracked [site] [tree] the same copy into an existing worktree (--all)
   hop rm  <site> <tree>     remove a worktree (its branch stays) and drop its own database;
                             serves main first if the site serves it. --force when it has
                             uncommitted changes (they are lost), --keep-db, -y skips the question
@@ -85,6 +90,7 @@ struct Opts {
     force: bool,
     no_setup: bool,
     switch: bool,
+    all: bool,
     from: Option<String>,
 }
 
@@ -109,6 +115,7 @@ fn run() -> Result<()> {
         force: take(&mut args, &["--force"]),
         no_setup: take(&mut args, &["--no-setup"]),
         switch: take(&mut args, &["--switch"]),
+        all: take(&mut args, &["--all"]),
     };
     if let Some(bad) = args.iter().find(|a| a.starts_with('-')) {
         bail!("unknown option {bad}; see hop --help");
@@ -165,7 +172,9 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        ["new", site, branch] => new_cli(&cfg, cfg.site(site)?, branch, &o),
+        ["new", site, branch] => new_cli(&cfg, cfg.site(site)?, branch, &o, false),
+        ["clone", site, branch] => new_cli(&cfg, cfg.site(site)?, branch, &o, true),
+        ["clone", ..] => bail!("usage: hop clone <site> <branch> [--from <base>] [--all] [-i] [--switch]"),
         ["new", ..] => bail!("usage: hop new <site> <branch> [--from <base>] [--no-setup] [-i] [--switch]"),
         ["rm" | "remove", site, tree] => {
             let site = cfg.site(site)?;
@@ -178,7 +187,7 @@ fn run() -> Result<()> {
             let (site, trees, i) = here(&cfg)?;
             switch_cli(&cfg, site, &trees, i, &o)
         }
-        [cmd @ ("setup" | "env" | "deps" | "build" | "shell" | "fork" | "path" | "open" | "isolate" | "share"), rest @ ..] => {
+        [cmd @ ("setup" | "env" | "deps" | "build" | "shell" | "fork" | "path" | "open" | "isolate" | "share" | "untracked"), rest @ ..] => {
             helper(&cfg, cmd, rest, &o)
         }
         [site] => print_site(&cfg, cfg.site(site)?),
@@ -280,12 +289,14 @@ fn rm_cli(cfg: &Config, site: &Site, trees: &[Tree], i: usize, o: &Opts) -> Resu
     Ok(())
 }
 
-fn new_cli(cfg: &Config, site: &Site, branch: &str, o: &Opts) -> Result<()> {
+fn new_cli(cfg: &Config, site: &Site, branch: &str, o: &Opts, clone: bool) -> Result<()> {
     let tree = actions::new_tree(site, branch, o.from.as_deref())?;
     println!("{}", actions::paint("32", &format!("✓ {} ({})", tilde(&tree.root), tree.branch_label())));
     let trees = trees::list(site)?;
     let i = index(&trees, &tree);
-    if !o.no_setup {
+    if clone {
+        println!("{}", actions::copy_untracked(site, main_tree(&trees)?, &trees[i], o.all)?);
+    } else if !o.no_setup {
         actions::setup(site, main_tree(&trees)?, &trees[i])?;
     }
     if o.isolate {
@@ -437,6 +448,7 @@ fn helper(cfg: &Config, cmd: &str, rest: &[&str], o: &Opts) -> Result<()> {
         "isolate" => {
             db::isolate(site, main_tree(&trees)?, tree, o.refresh)?;
         }
+        "untracked" => println!("{}", actions::copy_untracked(site, main_tree(&trees)?, tree, o.all)?),
         "share" => match db::share(site, main_tree(&trees)?, tree, o.keep)? {
             Some(dropped) => println!("{} uses the main database again; dropped {dropped}", tree.label()),
             None => println!("{} uses the main database again", tree.label()),
