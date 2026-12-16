@@ -154,6 +154,8 @@ struct App {
     orphans: Vec<(String, f64)>,
     msg: (String, Color),
     modal: Option<Modal>,
+    /// Shown while a slow action runs, so a key press gets an answer at once.
+    busy: Option<String>,
     select_branch: Option<String>,
     select_root: Option<PathBuf>,
     hits: Hits,
@@ -177,6 +179,7 @@ impl App {
             orphans: vec![],
             msg: ("double-click a tree to switch to it".into(), Color::DarkGray),
             modal: None,
+            busy: None,
             select_branch: None,
             select_root: None,
             hits: Hits::default(),
@@ -287,10 +290,17 @@ impl App {
         while !self.quit {
             term.draw(|f| self.draw(f))?;
             if event::poll(Duration::from_millis(500))? {
+                let started = Instant::now();
                 match event::read()? {
                     Event::Key(k) if k.kind == KeyEventKind::Press => self.key(k, term)?,
                     Event::Mouse(m) => self.mouse(m, term)?,
                     _ => {}
+                }
+                // Keys pressed while a slow action ran are stale (a repeated b would build).
+                if started.elapsed() > Duration::from_millis(150) {
+                    while event::poll(Duration::ZERO)? {
+                        let _ = event::read()?;
+                    }
                 }
             }
             if last.elapsed() >= Duration::from_secs(2) {
@@ -637,11 +647,14 @@ impl App {
                 let site = self.site();
                 let trees: Vec<Tree> = self.rows.iter().map(|r| r.tree.clone()).collect();
                 let tree = trees[i].clone();
+                let what = if delete_branch { "removing the worktree and its branch" } else { "removing the worktree" };
+                self.show_busy(term, format!("{what} {}…", tree.label()));
                 self.msg = match crate::remove(&self.cfg, &site, &trees, &tree, force, false, delete_branch) {
                     Ok(done) => (done.join(" · "), Color::Green),
                     Err(e) => (format!("{e:#}"), Color::Red),
                 };
                 self.load();
+                self.busy = None;
             }
             Some(Modal::Confirm { then: Pending::Refresh(i), .. }) => {
                 self.sel = i;
@@ -650,6 +663,7 @@ impl App {
             Some(Modal::Confirm { then: Pending::Share(i), .. }) => {
                 let site = self.site();
                 let tree = self.rows[i].tree.clone();
+                self.show_busy(term, format!("pointing {} back at the main database…", tree.label()));
                 let res = self.main().and_then(|main| db::share(&site, &main, &tree, false));
                 self.msg = match res {
                     Ok(Some(d)) => (format!("{} uses the main database again; dropped {d}", tree.label()), Color::Green),
@@ -657,9 +671,11 @@ impl App {
                     Err(e) => (format!("{e:#}"), Color::Red),
                 };
                 self.load();
+                self.busy = None;
             }
             Some(Modal::Confirm { then: Pending::Drop(names), .. }) => {
                 let site = self.site();
+                self.show_busy(term, format!("dropping {} database(s)…", names.len()));
                 let res = self.main().and_then(|main| {
                     let d = db::Db::new(&site, &main)?.context("no [site.db]")?;
                     let conn = d.connect()?;
@@ -673,6 +689,7 @@ impl App {
                     Err(e) => (format!("{e:#}"), Color::Red),
                 };
                 self.load();
+                self.busy = None;
             }
             Some(Modal::Add { mut draft, fields, focus, .. }) => match self.save_site(&mut draft, &fields) {
                 Ok(name) => {
@@ -716,6 +733,12 @@ impl App {
             None => {}
         }
         Ok(())
+    }
+
+    /// Draws a "working" box at once, before a slow action blocks the loop.
+    fn show_busy(&mut self, term: &mut DefaultTerminal, text: String) {
+        self.busy = Some(text);
+        let _ = term.draw(|f| self.draw(f));
     }
 
     /// The third choice (b) on a dialog that has one.
@@ -1025,6 +1048,20 @@ impl App {
     }
 
     fn draw_modal(&mut self, f: &mut Frame) {
+        if let Some(text) = &self.busy {
+            let area = f.area();
+            let width = (Span::raw(text.as_str()).width() as u16 + 6).min(area.width.saturating_sub(4)).max(20);
+            let r = Rect::new(area.x + (area.width.saturating_sub(width)) / 2, area.y + area.height.saturating_sub(5) / 2, width, 5.min(area.height));
+            f.render_widget(Clear, r);
+            let block = Block::bordered().title(" working ").border_style(Style::new().fg(Color::Yellow));
+            let inner = block.inner(r);
+            f.render_widget(block, r);
+            f.render_widget(Paragraph::new(format!("\n {text}")).wrap(Wrap { trim: false }), inner);
+            self.hits.yes = Rect::default();
+            self.hits.no = Rect::default();
+            self.hits.alt = Rect::default();
+            return;
+        }
         let Some(modal) = &self.modal else {
             self.hits.yes = Rect::default();
             self.hits.no = Rect::default();
