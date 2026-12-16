@@ -107,6 +107,7 @@ hop shop main            # back to the main checkout
 hop .                    # serve the worktree you are in (handy for agents)
 hop shop checkout -s -i  # set it up and give it its own database first, then switch
 hop ls                   # what every site serves, and what each worktree is missing
+hop info                 # the site and worktree of this folder: served, missing, database (for scripts and agents)
 
 hop new shop fix-login -i --switch   # new worktree on a new branch, set up, own database, served
 hop rm  shop fix-login               # remove it (branch kept), drop its database, serve main if it was served
@@ -156,6 +157,22 @@ The config file can be a dotenv file (the last assignment wins, as in phpdotenv 
 When a worktree is removed, its database stays behind. hop shows it as an orphan: the TUI warns and `X` drops it, and `hop doctor` offers to. hop only ever drops databases whose name carries the `__hop_` mark, and always asks first.
 
 Caches, queues and sessions stored outside the database (Redis, say) are still shared with the main tree.
+
+## Agent skill
+
+`skills/hop/SKILL.md` teaches coding agents (Claude Code, Codex) to use hop:
+- run `hop info` after making or entering a worktree
+- set the worktree up, then offer to serve it, switching only when you agree
+- offer its own database for risky data work
+- remove worktrees with `hop rm`, and clean up with `hop doctor`
+- never open the TUI
+
+Install it where your agent reads skills, for example:
+
+```sh
+mkdir -p ~/.agents/skills/hop && cp skills/hop/SKILL.md ~/.agents/skills/hop/   # Codex and other agents
+ln -s ../../.agents/skills/hop ~/.claude/skills/hop                             # Claude Code
+```
 
 ## Notes
 

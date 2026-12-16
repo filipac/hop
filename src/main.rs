@@ -21,6 +21,8 @@ hop: point a Herd site at any git worktree of its repo
   hop .                     serve the current worktree (run it inside one)
   hop <site>                list the site's worktrees
   hop ls                    list every site
+  hop info [dir]            the site and worktree of the folder: served or not, what it
+                            lacks, its database (for scripts and agents; exit 1 if none)
 
   hop add [dir]             add the repo you are in (or dir) as a site: detects the app
                             folder, Herd link, install/build commands and database keys
@@ -151,6 +153,14 @@ fn run() -> Result<()> {
     let cfg = Config::load()?;
     match a.as_slice() {
         [] => tui::run(cfg),
+        ["info", rest @ ..] => {
+            let dir = match rest {
+                [] => std::env::current_dir()?,
+                [d] => config::expand(d),
+                _ => bail!("usage: hop info [dir]"),
+            };
+            info_cli(&cfg, &dir)
+        }
         ["ls" | "status"] => {
             for s in &cfg.sites {
                 print_site(&cfg, s)?;
@@ -202,6 +212,54 @@ fn run() -> Result<()> {
             switch_cli(&cfg, site, &trees, i, &o)
         }
         _ => bail!("too many arguments; see hop --help"),
+    }
+}
+
+/// `hop info`: plain `key: value` lines about the worktree that holds `dir`.
+fn info_cli(cfg: &Config, dir: &std::path::Path) -> Result<()> {
+    let dir = if dir.is_relative() { std::env::current_dir()?.join(dir) } else { dir.to_path_buf() };
+    for site in &cfg.sites {
+        let Ok(trees) = trees::list(site) else { continue };
+        let Some(t) = trees::containing(&trees, &dir) else { continue };
+        let host = format!("{}.{}", site.name, cfg.tld);
+        let target = herd::target(cfg, site).map(|p| trees::canon(&p));
+        let served = trees.iter().find(|x| x.app.as_deref().map(trees::canon) == target && target.is_some());
+        let missing = trees::info(site, t).missing();
+        println!("site: {}", site.name);
+        println!("host: {host}");
+        println!("url: {}", site.open_url(&cfg.tld));
+        println!("tree: {}", t.label());
+        println!("branch: {}", t.branch_label());
+        println!("root: {}", t.root.display());
+        println!("app: {}", t.app.as_deref().map(|a| a.display().to_string()).unwrap_or_else(|| "none".into()));
+        println!("main: {}", if t.is_main { "yes" } else { "no" });
+        println!(
+            "served: {}",
+            match (served, &target) {
+                (Some(s), _) if s.root == t.root => "yes".to_string(),
+                (Some(s), _) => format!("no ({host} serves {})", s.label()),
+                (None, Some(p)) => format!("no ({host} serves {})", p.display()),
+                (None, None) => format!("no ({host} is not linked in Herd)"),
+            }
+        );
+        println!("missing: {}", if missing.is_empty() { "nothing".to_string() } else { missing.join(", ") });
+        let main = trees.iter().find(|x| x.is_main);
+        let database = match main.map(|m| db::Db::new(site, m)) {
+            Some(Ok(Some(d))) => match d.of(site, t) {
+                None => format!("no {} yet", d.cfg.file),
+                Some(n) if n == d.main_name => format!("{n} (shared with main)"),
+                Some(n) if d.is_fork(&n) => format!("{n} (own copy of {})", d.main_name),
+                Some(n) => n,
+            },
+            Some(Err(e)) => format!("unknown ({e:#})"),
+            _ => "not managed".into(),
+        };
+        println!("database: {database}");
+        return Ok(());
+    }
+    match detect::main_root(&dir) {
+        Ok(root) => bail!("{} is not a hop site (`hop add` adds it)", tilde(&root)),
+        Err(_) => bail!("{} is not inside a git repository", tilde(&dir)),
     }
 }
 
