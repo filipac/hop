@@ -1,5 +1,8 @@
 mod actions;
 mod config;
+mod db;
+mod detect;
+mod doctor;
 mod herd;
 mod trees;
 mod tui;
@@ -13,10 +16,16 @@ hop: point a Herd site at any git worktree of its repo
 
   hop                       interactive picker (TUI)
   hop <site> <tree>         serve <site> from <tree>: part of its folder or branch name,
-                            `main`, or a path. `-s` sets the tree up first
+                            `main`, or a path. -s sets the tree up first, -i gives it
+                            its own database first
   hop .                     serve the current worktree (run it inside one)
   hop <site>                list the site's worktrees
   hop ls                    list every site
+
+  hop add [dir]             add the repo you are in (or dir) as a site: detects the app
+                            folder, Herd link, install/build commands and database keys
+  hop new <site> <branch>   make a worktree on a new branch and set it up
+                            (--from <base>, --no-setup, -i own database, --switch)
 
   hop setup [site] [tree]   copy config, clone + install dependencies, build assets
   hop env   [site] [tree]   copy the gitignored config (.env…) from the main tree
@@ -26,6 +35,14 @@ hop: point a Herd site at any git worktree of its repo
   hop fork  [site] [tree]   open the worktree in your git client (git_app, default Fork)
   hop path  [site] [tree]   print the folder the site serves (or the tree's)
   hop open  [site]          open the site's url
+
+  hop isolate [site] [tree] copy the main database into the tree's own and point only
+                            the tree's config at it (--refresh copies main again)
+  hop share   [site] [tree] point the tree back at the main database and drop its own
+                            (--keep keeps it)
+  hop db      [site]        which database each worktree uses, and orphaned ones
+  hop doctor  [site]        check links, setup and databases; offers to drop databases
+                            of worktrees that are gone (-y drops them without asking)
 
   Without a tree, helpers use the worktree you are in, else the one the site serves.
   Config: ~/.config/hop/config.toml (or $HOP_CONFIG). `hop config` prints its path.
@@ -44,6 +61,28 @@ fn take(args: &mut Vec<String>, names: &[&str]) -> bool {
     args.len() != before
 }
 
+fn take_value(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
+    let Some(i) = args.iter().position(|a| a == name) else { return Ok(None) };
+    if i + 1 >= args.len() {
+        bail!("{name} needs a value");
+    }
+    let v = args.remove(i + 1);
+    args.remove(i);
+    Ok(Some(v))
+}
+
+#[derive(Default)]
+struct Opts {
+    setup: bool,
+    isolate: bool,
+    yes: bool,
+    refresh: bool,
+    keep: bool,
+    no_setup: bool,
+    switch: bool,
+    from: Option<String>,
+}
+
 fn run() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if take(&mut args, &["-h", "--help", "help"]) {
@@ -54,7 +93,16 @@ fn run() -> Result<()> {
         println!("hop {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let setup_first = take(&mut args, &["-s", "--setup"]);
+    let o = Opts {
+        from: take_value(&mut args, "--from")?,
+        setup: take(&mut args, &["-s", "--setup"]),
+        isolate: take(&mut args, &["-i", "--isolate"]),
+        yes: take(&mut args, &["-y", "--yes"]),
+        refresh: take(&mut args, &["--refresh"]),
+        keep: take(&mut args, &["--keep"]),
+        no_setup: take(&mut args, &["--no-setup"]),
+        switch: take(&mut args, &["--switch"]),
+    };
     if let Some(bad) = args.iter().find(|a| a.starts_with('-')) {
         bail!("unknown option {bad}; see hop --help");
     }
@@ -62,6 +110,24 @@ fn run() -> Result<()> {
     if a == ["config"] {
         println!("{}", config::path().display());
         return Ok(());
+    }
+
+    if let ["add", rest @ ..] = a.as_slice() {
+        let dir = match rest {
+            [] => std::env::current_dir()?,
+            [d] => config::expand(d),
+            _ => bail!("usage: hop add [dir] [-y]"),
+        };
+        add_cli(&Config::load_or_default()?, &dir, o.yes)?;
+        return Ok(());
+    }
+    // First run: no config yet. Offer the repo we are in, then open the TUI.
+    if a.is_empty() && !config::path().exists() {
+        use std::io::IsTerminal;
+        let cwd = std::env::current_dir()?;
+        if !std::io::stdin().is_terminal() || !add_cli(&Config::load_or_default()?, &cwd, false)? {
+            bail!("no config yet: run `hop add` inside a repo Herd serves (see hop --help)");
+        }
     }
 
     let cfg = Config::load()?;
@@ -73,22 +139,83 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
+        ["doctor", rest @ ..] => {
+            let sites: Vec<&Site> = match rest {
+                [] => cfg.sites.iter().collect(),
+                [s] => vec![cfg.site(s)?],
+                _ => bail!("usage: hop doctor [site] [-y]"),
+            };
+            doctor::run(&cfg, &sites, o.yes)
+        }
+        ["db", rest @ ..] => {
+            let sites: Vec<&Site> = match rest {
+                [] => cfg.sites.iter().filter(|s| s.db.is_some()).collect(),
+                [s] => vec![cfg.site(s)?],
+                _ => bail!("usage: hop db [site]"),
+            };
+            for s in sites {
+                doctor::print_db(s)?;
+            }
+            Ok(())
+        }
+        ["new", site, branch] => new_cli(&cfg, cfg.site(site)?, branch, &o),
+        ["new", ..] => bail!("usage: hop new <site> <branch> [--from <base>] [--no-setup] [-i] [--switch]"),
         ["." | "here"] => {
             let (site, trees, i) = here(&cfg)?;
-            switch_cli(&cfg, site, &trees, i, setup_first)
+            switch_cli(&cfg, site, &trees, i, &o)
         }
-        [cmd @ ("setup" | "env" | "deps" | "build" | "shell" | "fork" | "path" | "open"), rest @ ..] => {
-            helper(&cfg, cmd, rest)
+        [cmd @ ("setup" | "env" | "deps" | "build" | "shell" | "fork" | "path" | "open" | "isolate" | "share"), rest @ ..] => {
+            helper(&cfg, cmd, rest, &o)
         }
         [site] => print_site(&cfg, cfg.site(site)?),
         [site, tree] => {
             let site = cfg.site(site)?;
             let trees = trees::list(site)?;
             let i = index(&trees, trees::find(site, &trees, tree)?);
-            switch_cli(&cfg, site, &trees, i, setup_first)
+            switch_cli(&cfg, site, &trees, i, &o)
         }
         _ => bail!("too many arguments; see hop --help"),
     }
+}
+
+/// Shows the entry `hop add` would write for the repo at `dir`, and writes it when confirmed.
+fn add_cli(cfg: &Config, dir: &std::path::Path, yes: bool) -> Result<bool> {
+    let d = detect::detect(cfg, dir)?;
+    println!("hop can serve {} as {}.{} with this entry:", d.repo, d.name, cfg.tld);
+    print!("{}", actions::paint("2", &d.toml()));
+    if !d.linked {
+        println!(
+            "\nHerd has no {0} link yet: the first switch makes it (run `herd secure {0}` once for https).",
+            d.name
+        );
+    }
+    println!();
+    if !yes && !doctor::ask(&format!("Add it to {}?", tilde(&config::path()))) {
+        return Ok(false);
+    }
+    let p = detect::append(&d)?;
+    println!("added {} to {}. Edit the file to change it; `hop` opens it in the TUI.", d.name, tilde(&p));
+    Ok(true)
+}
+
+fn new_cli(cfg: &Config, site: &Site, branch: &str, o: &Opts) -> Result<()> {
+    let tree = actions::new_tree(site, branch, o.from.as_deref())?;
+    println!("{}", actions::paint("32", &format!("✓ {} ({})", tilde(&tree.root), tree.branch_label())));
+    let trees = trees::list(site)?;
+    let i = index(&trees, &tree);
+    if !o.no_setup {
+        actions::setup(site, main_tree(&trees)?, &trees[i])?;
+    }
+    if o.isolate {
+        db::isolate(site, main_tree(&trees)?, &trees[i], false)?;
+    }
+    if o.switch {
+        let sw = switch(cfg, site, &trees[i])?;
+        println!("{}", describe(cfg, site, &trees[i], &sw));
+    } else {
+        println!("serve it with: hop {} {}", site.name, tree.label());
+    }
+    Ok(())
 }
 
 pub struct Switched {
@@ -119,10 +246,18 @@ pub fn describe(cfg: &Config, site: &Site, tree: &Tree, sw: &Switched) -> String
     s
 }
 
-fn switch_cli(cfg: &Config, site: &Site, trees: &[Tree], i: usize, setup_first: bool) -> Result<()> {
+fn switch_cli(cfg: &Config, site: &Site, trees: &[Tree], i: usize, o: &Opts) -> Result<()> {
     let tree = &trees[i];
-    if setup_first {
+    if o.setup {
         actions::setup(site, main_tree(trees)?, tree)?;
+    }
+    if o.isolate {
+        let own = db::Db::new(site, main_tree(trees)?)?
+            .and_then(|d| d.of(site, tree).map(|n| d.is_fork(&n)))
+            .unwrap_or(false);
+        if !own {
+            db::isolate(site, main_tree(trees)?, tree, false)?;
+        }
     }
     let sw = switch(cfg, site, tree)?;
     println!("{}", describe(cfg, site, tree, &sw));
@@ -189,7 +324,7 @@ fn pick<'a>(cfg: &'a Config, rest: &[&str]) -> Result<(&'a Site, Vec<Tree>, usiz
     }
 }
 
-fn helper(cfg: &Config, cmd: &str, rest: &[&str]) -> Result<()> {
+fn helper(cfg: &Config, cmd: &str, rest: &[&str], o: &Opts) -> Result<()> {
     if cmd == "open" {
         let site = match rest {
             [] => match here(cfg) {
@@ -217,6 +352,13 @@ fn helper(cfg: &Config, cmd: &str, rest: &[&str]) -> Result<()> {
         "build" => actions::build(site, tree)?,
         "deps" => actions::deps(site, main_tree(&trees)?, tree)?,
         "setup" => actions::setup(site, main_tree(&trees)?, tree)?,
+        "isolate" => {
+            db::isolate(site, main_tree(&trees)?, tree, o.refresh)?;
+        }
+        "share" => match db::share(site, main_tree(&trees)?, tree, o.keep)? {
+            Some(dropped) => println!("{} uses the main database again; dropped {dropped}", tree.label()),
+            None => println!("{} uses the main database again", tree.label()),
+        },
         "env" => {
             for line in actions::env(site, main_tree(&trees)?, tree)? {
                 println!("{line}");

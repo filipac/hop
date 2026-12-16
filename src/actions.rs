@@ -1,9 +1,10 @@
 //! Helpers that make a worktree servable: copy the gitignored config from the main tree,
 //! clone vendor/node_modules from it (APFS clones: instant, no extra disk), install, build.
 
-use crate::config::{tilde, Site};
-use crate::trees::Tree;
+use crate::config::{expand, tilde, Site};
+use crate::trees::{self, Tree};
 use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
@@ -51,6 +52,15 @@ fn copy_missing(list: &[String], main: &Path, app: &Path) -> Result<Vec<String>>
         }
     }
     Ok(report)
+}
+
+/// Copies one path from the main tree's app folder when the tree lacks it.
+pub fn copy_one(rel: &str, main: &Path, app: &Path) -> Result<()> {
+    let (src, dst) = (main.join(rel), app.join(rel));
+    if dst.symlink_metadata().is_err() {
+        clone_path(&src, &dst).with_context(|| format!("copying {rel} from the main tree"))?;
+    }
+    Ok(())
 }
 
 /// Copies the gitignored config (`copy`: .env and friends) from the main tree.
@@ -101,24 +111,116 @@ fn print_report(title: &str, lines: &[String]) {
     }
 }
 
-/// Clone deps from the main tree, then install.
-pub fn deps(site: &Site, main: &Tree, tree: &Tree) -> Result<()> {
+fn porcelain(root: &Path) -> HashSet<String> {
+    trees::git(root, &["status", "--porcelain"])
+        .map(|o| o.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Runs `f`, then lists the files it changed that git tracks or shows (a build that rewrites
+/// committed assets, an install that rewrites a lockfile), so they are not committed by accident.
+fn watching(tree: &Tree, f: impl FnOnce() -> Result<()>) -> Result<()> {
+    let before = porcelain(&tree.root);
+    let res = f();
+    let after = porcelain(&tree.root);
+    let mut new: Vec<&String> = after.difference(&before).collect();
+    if !new.is_empty() {
+        new.sort();
+        println!("{}", paint("1;33", "▸ files this changed in the worktree (git status):"));
+        for l in &new {
+            println!("  {l}");
+        }
+        println!(
+            "  {}",
+            paint("2", &format!("if that is not meant to ship: git -C {} restore -- <path>", tilde(&tree.root)))
+        );
+    }
+    res
+}
+
+fn deps_inner(site: &Site, main: &Tree, tree: &Tree) -> Result<()> {
     if !site.clone.is_empty() {
         print_report("clone dependencies from the main tree", &seed(site, main, tree)?);
     }
     run(&site.install, tree.app(site)?)
 }
 
+/// Clone deps from the main tree, then install.
+pub fn deps(site: &Site, main: &Tree, tree: &Tree) -> Result<()> {
+    watching(tree, || deps_inner(site, main, tree))
+}
+
 pub fn build(site: &Site, tree: &Tree) -> Result<()> {
-    run(&site.build, tree.app(site)?)
+    watching(tree, || run(&site.build, tree.app(site)?))
 }
 
 /// Everything a fresh worktree needs: config, dependencies, built assets.
 pub fn setup(site: &Site, main: &Tree, tree: &Tree) -> Result<()> {
     println!("{}", paint("1", &format!("Setting up {} for {}", tree.label(), site.name)));
-    print_report("copy config from the main tree", &env(site, main, tree)?);
-    deps(site, main, tree)?;
-    build(site, tree)
+    watching(tree, || {
+        print_report("copy config from the main tree", &env(site, main, tree)?);
+        deps_inner(site, main, tree)?;
+        run(&site.build, tree.app(site)?)
+    })
+}
+
+fn sq(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The branch new worktrees start from: configured, else origin's default branch.
+pub fn default_base(site: &Site) -> Option<String> {
+    site.base.clone().or_else(|| {
+        trees::git(&site.repo_path(), &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+/// Makes a worktree on a new branch with the site's `new` command, and returns it.
+pub fn new_tree(site: &Site, branch: &str, base: Option<&str>) -> Result<Tree> {
+    let branch = branch.trim();
+    let repo = site.repo_path();
+    let ok = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["check-ref-format", "--branch", branch])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if branch.is_empty() || !ok {
+        bail!("{branch:?} is not a valid branch name");
+    }
+    let slug: String = branch
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let path = match &site.worktrees {
+        Some(t) => expand(&t.replace("{slug}", &slug)),
+        None => {
+            let name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            repo.parent().unwrap_or(&repo).join(format!("{name}-{slug}"))
+        }
+    };
+    let base = base.map(str::to_string).or_else(|| default_base(site)).unwrap_or_else(|| "HEAD".into());
+    let cmd = site
+        .new
+        .replace("{repo}", &sq(&repo.to_string_lossy()))
+        .replace("{branch}", &sq(branch))
+        .replace("{path}", &sq(&path.to_string_lossy()))
+        .replace("{base}", &sq(&base));
+    println!("{}", paint("1;36", &format!("▸ {cmd}")));
+    let st = Command::new("/bin/sh").arg("-c").arg(&cmd).current_dir(&repo).status()?;
+    if !st.success() {
+        bail!("`{cmd}` failed ({st})");
+    }
+    trees::list(site)?
+        .into_iter()
+        .find(|t| t.branch.as_deref() == Some(branch))
+        .with_context(|| format!("the command ran, but no worktree has branch {branch} checked out"))
 }
 
 pub fn open(url: &str) -> Result<()> {

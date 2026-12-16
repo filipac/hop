@@ -11,7 +11,7 @@ url     = "https://shop-dev.example.com" # what `o` opens, e.g. your tunnel; def
 aliases = ["s"]
 copy    = [".env"]                       # gitignored files copied from the main tree
 clone   = ["vendor", "node_modules"]     # APFS-cloned from the main tree when missing
-install = ["composer install --no-interaction", "npm install --no-audit --no-fund"]
+install = ["composer install --no-interaction", "npm install --no-audit --no-fund --no-save"]
 build   = ["npm run build"]
 built   = "public/build/manifest.json"   # exists once the assets are built
 "#;
@@ -57,6 +57,78 @@ pub struct Site {
     #[serde(default)]
     pub build: Vec<String>,
     pub built: Option<String>,
+    /// Per-tree databases (`hop isolate`). Leave out to keep every tree on the main database.
+    pub db: Option<DbConfig>,
+    /// The command `hop new` runs to make a worktree; {repo}, {branch}, {path} and {base}
+    /// are filled in, shell-quoted. hop then finds the worktree by its branch.
+    #[serde(default = "default_new")]
+    pub new: String,
+    /// Where `hop new` puts a worktree ({slug}: the branch as a folder name).
+    /// Default: next to the repo, `<repo folder>-{slug}`.
+    pub worktrees: Option<String>,
+    /// What new branches start from. Default: origin's default branch.
+    pub base: Option<String>,
+}
+
+fn default_new() -> String {
+    "git worktree add --no-track -b {branch} {path} {base}".into()
+}
+
+/// Where a site keeps its database settings, read from the main tree and written to a tree.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbConfig {
+    /// Only "mysql" (MySQL / MariaDB, as DBngin runs them) for now.
+    #[serde(default = "default_driver")]
+    pub driver: String,
+    /// The file inside the app folder: dotenv (`KEY=value`, the last one wins) or, for a
+    /// `.php` file, PHP constants (`define('KEY', 'value')`, the first one wins).
+    #[serde(default = "default_db_file")]
+    pub file: String,
+    #[serde(default = "k_name")]
+    pub name: String,
+    #[serde(default = "k_host")]
+    pub host: String,
+    #[serde(default = "k_port")]
+    pub port: String,
+    #[serde(default = "k_user")]
+    pub user: String,
+    #[serde(default = "k_pass")]
+    pub pass: String,
+    /// The port when the config file sets none (default 3306). Set it when the app's own
+    /// code defaults to another one.
+    pub default_port: Option<u16>,
+    /// Folder with the mysql and mysqldump clients. Default: the one next to the mysqld
+    /// listening on the port (DBngin), else PATH.
+    pub bin: Option<String>,
+}
+
+impl DbConfig {
+    pub fn port_fallback(&self) -> u16 {
+        self.default_port.unwrap_or(3306)
+    }
+}
+
+fn default_driver() -> String {
+    "mysql".into()
+}
+fn default_db_file() -> String {
+    ".env".into()
+}
+fn k_name() -> String {
+    "DB_DATABASE".into()
+}
+fn k_host() -> String {
+    "DB_HOST".into()
+}
+fn k_port() -> String {
+    "DB_PORT".into()
+}
+fn k_user() -> String {
+    "DB_USERNAME".into()
+}
+fn k_pass() -> String {
+    "DB_PASSWORD".into()
 }
 
 fn default_sites() -> String {
@@ -118,6 +190,16 @@ impl Config {
             bail!("{} has no [[site]] entries", p.display());
         }
         Ok(cfg)
+    }
+
+    /// The config, or the defaults with no sites when the file does not exist yet.
+    pub fn load_or_default() -> Result<Config> {
+        if path().exists() {
+            let p = path();
+            let text = std::fs::read_to_string(&p)?;
+            return toml::from_str(&text).with_context(|| format!("cannot parse {}", p.display()));
+        }
+        Ok(toml::from_str("")?)
     }
 
     /// A site by name, alias or unique name prefix.

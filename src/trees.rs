@@ -121,6 +121,18 @@ pub fn list(site: &Site) -> Result<Vec<Tree>> {
     Ok(trees)
 }
 
+/// Worktree entries git still lists although their folder is gone (`git worktree prune` clears them).
+pub fn stale(site: &Site) -> Vec<PathBuf> {
+    let Ok(out) = git(&site.repo_path(), &["worktree", "list", "--porcelain"]) else { return vec![] };
+    out.split("\n\n")
+        .filter_map(|b| {
+            let root = b.lines().find_map(|l| l.strip_prefix("worktree "))?;
+            let prunable = b.lines().any(|l| l.starts_with("prunable"));
+            (prunable || !Path::new(root).exists()).then(|| PathBuf::from(root))
+        })
+        .collect()
+}
+
 fn resolve_app(site: &Site, root: &Path) -> Option<PathBuf> {
     let cands: Vec<PathBuf> = site
         .app

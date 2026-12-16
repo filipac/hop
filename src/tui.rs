@@ -1,8 +1,10 @@
 use crate::actions;
 use crate::config::{tilde, Config, Site};
+use crate::db;
+use crate::detect::{self, Draft};
 use crate::herd;
 use crate::trees::{self, Info, Tree};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
     MouseButton, MouseEvent, MouseEventKind,
@@ -12,7 +14,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScree
 use ratatui::layout::Constraint::{Length, Min};
 use ratatui::layout::{Margin, Position};
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Tabs};
+use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap};
 use ratatui::DefaultTerminal;
 use std::io::stdout;
 use std::path::PathBuf;
@@ -26,7 +28,9 @@ pub fn run(cfg: Config) -> Result<()> {
         let _ = execute!(stdout(), DisableMouseCapture);
         hook(info);
     }));
-    let res = App::new(cfg).run(&mut term);
+    let mut app = App::new(cfg);
+    app.start_from_cwd();
+    let res = app.run(&mut term);
     let _ = execute!(stdout(), DisableMouseCapture);
     ratatui::restore();
     res
@@ -41,37 +45,78 @@ enum Act {
     Env,
     Deps,
     Build,
-    Open,
-    OpenLocal,
+    Isolate,
+    Share,
     GitApp,
     Shell,
+    New,
+    Add,
+    Open,
+    OpenLocal,
+    DropOrphans,
     Refresh,
     NextSite,
     Quit,
 }
 
-/// The bottom bar: key, label, action. Each item is also a button.
-const BAR: &[(&str, &str, Act)] = &[
-    ("⏎", "switch", Act::Switch),
-    ("m", "main", Act::Main),
-    ("s", "setup", Act::Setup),
-    ("e", "env", Act::Env),
-    ("d", "deps", Act::Deps),
-    ("b", "build", Act::Build),
-    ("o", "open", Act::Open),
-    ("O", ".test", Act::OpenLocal),
-    ("f", "", Act::GitApp), // label: the git app's name
-    ("t", "shell", Act::Shell),
-    ("r", "refresh", Act::Refresh),
-    ("⇥", "site", Act::NextSite),
-    ("q", "quit", Act::Quit),
+/// The bottom bar, two rows of (key, label, action). Each item is also a button.
+const BAR: [&[(&str, &str, Act)]; 2] = [
+    &[
+        ("⏎", "switch", Act::Switch),
+        ("m", "main", Act::Main),
+        ("s", "setup", Act::Setup),
+        ("e", "env", Act::Env),
+        ("d", "deps", Act::Deps),
+        ("b", "build", Act::Build),
+        ("i", "own db", Act::Isolate),
+        ("I", "share db", Act::Share),
+        ("f", "", Act::GitApp), // label: the git app's name
+        ("t", "shell", Act::Shell),
+    ],
+    &[
+        ("n", "new tree", Act::New),
+        ("a", "add site", Act::Add),
+        ("o", "open", Act::Open),
+        ("O", ".test", Act::OpenLocal),
+        ("X", "drop orphan dbs", Act::DropOrphans),
+        ("r", "refresh", Act::Refresh),
+        ("⇥", "site", Act::NextSite),
+        ("q", "quit", Act::Quit),
+    ],
 ];
+
+/// Which database a tree's config points at.
+#[derive(Clone, PartialEq, Eq)]
+enum DbView {
+    Off,
+    NoFile,
+    Main,
+    Own(String),
+    Missing(String),
+    Other(String),
+}
 
 struct Entry {
     tree: Tree,
     info: Info,
     app: Option<PathBuf>, // canonical, to compare with the link target
+    db: DbView,
 }
+
+enum Pending {
+    Refresh(usize),
+    Share(usize),
+    Drop(Vec<String>),
+}
+
+enum Modal {
+    Confirm { text: String, then: Pending },
+    Input { value: String },
+    /// The add-a-site form: name, repo, app, url, install, build.
+    Add { draft: Box<Draft>, fields: Vec<String>, focus: usize, error: Option<String> },
+}
+
+const ADD_FIELDS: [&str; 6] = ["name", "repo", "app", "url", "install", "build"];
 
 /// Where things were drawn in the last frame, for mouse clicks.
 #[derive(Default)]
@@ -79,6 +124,9 @@ struct Hits {
     tabs: Vec<(Rect, usize)>,
     rows: Rect,
     bar: Vec<(Rect, Act)>,
+    yes: Rect,
+    no: Rect,
+    fields: Vec<Rect>,
 }
 
 struct App {
@@ -90,7 +138,13 @@ struct App {
     target: Option<PathBuf>,
     active: Option<usize>,
     error: Option<String>,
+    db_main: Option<String>,
+    db_err: Option<String>,
+    orphans: Vec<(String, f64)>,
     msg: (String, Color),
+    modal: Option<Modal>,
+    select_branch: Option<String>,
+    select_root: Option<PathBuf>,
     hits: Hits,
     last_click: Option<(usize, Instant)>,
     quit: bool,
@@ -107,10 +161,33 @@ impl App {
             target: None,
             active: None,
             error: None,
+            db_main: None,
+            db_err: None,
+            orphans: vec![],
             msg: ("double-click a tree to switch to it".into(), Color::DarkGray),
+            modal: None,
+            select_branch: None,
+            select_root: None,
             hits: Hits::default(),
             last_click: None,
             quit: false,
+        }
+    }
+
+    /// Opens on the site and worktree the current folder belongs to.
+    fn start_from_cwd(&mut self) {
+        let Ok(cwd) = std::env::current_dir() else { return };
+        for (i, s) in self.cfg.sites.iter().enumerate() {
+            if let Ok(ts) = trees::list(s) {
+                if let Some(t) = trees::containing(&ts, &cwd) {
+                    self.site = i;
+                    self.select_root = Some(t.root.clone());
+                    return;
+                }
+            }
+        }
+        if detect::main_root(&cwd).is_ok() {
+            self.msg = (format!("{} is not a hop site yet: a adds it", tilde(&cwd)), Color::Yellow);
         }
     }
 
@@ -129,7 +206,7 @@ impl App {
                     .zip(infos)
                     .map(|(tree, info)| {
                         let app = tree.app.as_deref().map(trees::canon);
-                        Entry { tree, info, app }
+                        Entry { tree, info, app, db: DbView::Off }
                     })
                     .collect();
                 self.error = None;
@@ -139,11 +216,51 @@ impl App {
                 self.error = Some(format!("{e:#}"));
             }
         }
+        self.load_db(&site);
         self.read_target();
-        self.sel = keep
-            .and_then(|k| self.rows.iter().position(|r| r.tree.root == k))
+        let wanted = self.select_branch.take();
+        let root = self.select_root.take();
+        self.sel = wanted
+            .and_then(|b| self.rows.iter().position(|r| r.tree.branch.as_deref() == Some(b.as_str())))
+            .or_else(|| root.and_then(|k| self.rows.iter().position(|r| r.tree.root == k)))
+            .or_else(|| keep.and_then(|k| self.rows.iter().position(|r| r.tree.root == k)))
             .or(self.active)
             .unwrap_or(0);
+    }
+
+    fn load_db(&mut self, site: &Site) {
+        self.db_main = None;
+        self.db_err = None;
+        self.orphans.clear();
+        let Some(main) = self.rows.iter().find(|r| r.tree.is_main).map(|r| r.tree.clone()) else { return };
+        let db = match db::Db::new(site, &main) {
+            Ok(Some(d)) => d,
+            Ok(None) => return,
+            Err(e) => {
+                self.db_err = Some(format!("{e:#}"));
+                return;
+            }
+        };
+        self.db_main = Some(db.main_name.clone());
+        let trees: Vec<Tree> = self.rows.iter().map(|r| r.tree.clone()).collect();
+        let scan = db.connect().and_then(|c| db::scan(site, &db, &c, &trees));
+        if let Err(e) = &scan {
+            self.db_err = Some(format!("{e:#}"));
+        }
+        for r in &mut self.rows {
+            r.db = match db.of(site, &r.tree) {
+                None => DbView::NoFile,
+                Some(n) if n == db.main_name => DbView::Main,
+                Some(n) => match &scan {
+                    Ok(s) if !s.exists(&n) => DbView::Missing(n),
+                    _ if db.is_fork(&n) => DbView::Own(n),
+                    _ => DbView::Other(n),
+                },
+            };
+        }
+        if let Ok(s) = scan {
+            self.orphans = s.orphans;
+        }
     }
 
     /// Re-reads where the site link points (another terminal or agent may have switched it).
@@ -185,10 +302,16 @@ impl App {
     }
 
     fn key(&mut self, k: KeyEvent, term: &mut DefaultTerminal) -> Result<()> {
+        if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+            self.quit = true;
+            return Ok(());
+        }
+        if self.modal.is_some() {
+            return self.modal_key(k, term);
+        }
         let n = self.rows.len();
         let sites = self.cfg.sites.len();
         let act = match k.code {
-            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => Act::Quit,
             KeyCode::Char('q') | KeyCode::Esc => Act::Quit,
             KeyCode::Enter => Act::Switch,
             KeyCode::Char('m') => Act::Main,
@@ -196,10 +319,15 @@ impl App {
             KeyCode::Char('e') => Act::Env,
             KeyCode::Char('d') => Act::Deps,
             KeyCode::Char('b') => Act::Build,
-            KeyCode::Char('o') => Act::Open,
-            KeyCode::Char('O') => Act::OpenLocal,
+            KeyCode::Char('i') => Act::Isolate,
+            KeyCode::Char('I') => Act::Share,
             KeyCode::Char('f') => Act::GitApp,
             KeyCode::Char('t') => Act::Shell,
+            KeyCode::Char('n') => Act::New,
+            KeyCode::Char('a') => Act::Add,
+            KeyCode::Char('o') => Act::Open,
+            KeyCode::Char('O') => Act::OpenLocal,
+            KeyCode::Char('X') => Act::DropOrphans,
             KeyCode::Char('r') => Act::Refresh,
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => Act::NextSite,
             KeyCode::Down | KeyCode::Char('j') if n > 0 => {
@@ -231,11 +359,67 @@ impl App {
         self.act(act, term)
     }
 
+    fn modal_key(&mut self, k: KeyEvent, term: &mut DefaultTerminal) -> Result<()> {
+        match self.modal.as_mut() {
+            Some(Modal::Confirm { .. }) => match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => return self.confirm(term),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
+                    self.modal = None;
+                    self.msg = ("cancelled".into(), Color::DarkGray);
+                }
+                _ => {}
+            },
+            Some(Modal::Add { fields, focus, .. }) => match k.code {
+                KeyCode::Esc => {
+                    self.modal = None;
+                    self.msg = ("cancelled".into(), Color::DarkGray);
+                }
+                KeyCode::Enter => return self.confirm(term),
+                KeyCode::Tab | KeyCode::Down => *focus = (*focus + 1) % fields.len(),
+                KeyCode::BackTab | KeyCode::Up => *focus = (*focus + fields.len() - 1) % fields.len(),
+                KeyCode::Backspace => {
+                    fields[*focus].pop();
+                }
+                KeyCode::Char(c) => fields[*focus].push(c),
+                _ => {}
+            },
+            Some(Modal::Input { value }) => match k.code {
+                KeyCode::Esc => {
+                    self.modal = None;
+                    self.msg = ("cancelled".into(), Color::DarkGray);
+                }
+                KeyCode::Enter => return self.confirm(term),
+                KeyCode::Backspace => {
+                    value.pop();
+                }
+                KeyCode::Char(c) if !c.is_whitespace() => value.push(c),
+                _ => {}
+            },
+            None => {}
+        }
+        Ok(())
+    }
+
     /// Wheel moves the selection; a click selects a tree, a double-click switches to it;
     /// clicks on a site tab or a bottom-bar item do what their key does.
     fn mouse(&mut self, m: MouseEvent, term: &mut DefaultTerminal) -> Result<()> {
         let n = self.rows.len();
         let pos = Position::new(m.column, m.row);
+        if self.modal.is_some() {
+            if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                if let Some(i) = self.hits.fields.iter().position(|r| r.contains(pos)) {
+                    if let Some(Modal::Add { focus, .. }) = self.modal.as_mut() {
+                        *focus = i;
+                    }
+                } else if self.hits.yes.contains(pos) {
+                    return self.confirm(term);
+                } else if self.hits.no.contains(pos) {
+                    self.modal = None;
+                    self.msg = ("cancelled".into(), Color::DarkGray);
+                }
+            }
+            return Ok(());
+        }
         match m.kind {
             MouseEventKind::ScrollDown if n > 0 => self.sel = (self.sel + 1).min(n - 1),
             MouseEventKind::ScrollUp => self.sel = self.sel.saturating_sub(1),
@@ -276,6 +460,43 @@ impl App {
             }
             Act::Open => self.open(self.site().open_url(&self.cfg.tld)),
             Act::OpenLocal => self.open(self.site().local_url(&self.cfg.tld)),
+            Act::New => self.modal = Some(Modal::Input { value: String::new() }),
+            Act::Add => {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let (draft, error) = match detect::detect(&self.cfg, &cwd) {
+                    Ok(d) => {
+                        let taken = self.cfg.sites.iter().any(|s| s.name == d.name);
+                        let e = taken.then(|| format!("{} is already a site here; pick another name or repo", d.name));
+                        (d, e)
+                    }
+                    Err(_) => (Draft::default(), Some("type the repo path (hop looks at the folder you started it in)".into())),
+                };
+                let fields = vec![
+                    draft.name.clone(),
+                    draft.repo.clone(),
+                    draft.app.clone(),
+                    draft.url.clone(),
+                    draft.install.join("; "),
+                    draft.build.join("; "),
+                ];
+                self.modal = Some(Modal::Add { draft: Box::new(draft), fields, focus: 0, error });
+            }
+            Act::DropOrphans => {
+                if self.orphans.is_empty() {
+                    self.msg = ("no databases left by removed worktrees".into(), Color::DarkGray);
+                } else {
+                    let names: Vec<String> = self.orphans.iter().map(|(n, _)| n.clone()).collect();
+                    let list = self.orphans.iter().map(|(n, mb)| format!("{n} ({mb:.1} MB)")).collect::<Vec<_>>();
+                    self.modal = Some(Modal::Confirm {
+                        text: format!(
+                            "Drop {} database(s) of worktrees that are gone?\n\n{}",
+                            names.len(),
+                            list.join("\n")
+                        ),
+                        then: Pending::Drop(names),
+                    });
+                }
+            }
             _ if self.rows.is_empty() => {}
             Act::Switch => self.switch(self.sel),
             Act::Main => {
@@ -305,8 +526,145 @@ impl App {
                     Err(e) => (format!("{e:#}"), Color::Red),
                 };
             }
+            Act::Isolate => {
+                let (label, is_main, view) = {
+                    let r = &self.rows[self.sel];
+                    (r.tree.label(), r.tree.is_main, r.db.clone())
+                };
+                let main = self.db_main.clone().unwrap_or_default();
+                match view {
+                    _ if is_main => self.msg = (format!("{label} is the main tree; it keeps {main}"), Color::Yellow),
+                    DbView::Off => self.msg = self.no_db(),
+                    DbView::Own(n) => {
+                        self.modal = Some(Modal::Confirm {
+                            text: format!("{label} already has its own database {n}.\n\nReplace it with a fresh copy of {main}?"),
+                            then: Pending::Refresh(self.sel),
+                        })
+                    }
+                    _ => self.with_tree(term, true, |site, main, tree| db::isolate(site, main, tree, false).map(|_| ()))?,
+                }
+            }
+            Act::Share => {
+                let r = &self.rows[self.sel];
+                let main = self.db_main.clone().unwrap_or_default();
+                match r.db.clone() {
+                    DbView::Off => self.msg = self.no_db(),
+                    DbView::Main => self.msg = (format!("{} already uses {main}", r.tree.label()), Color::DarkGray),
+                    DbView::NoFile => self.msg = (format!("{} has no config yet (s sets it up)", r.tree.label()), Color::Yellow),
+                    DbView::Own(n) | DbView::Missing(n) | DbView::Other(n) => {
+                        let drop = if n.contains(db::MARK) {
+                            format!(" and drop {n}")
+                        } else {
+                            String::new()
+                        };
+                        self.modal = Some(Modal::Confirm {
+                            text: format!("Point {} back at {main}{drop}?", r.tree.label()),
+                            then: Pending::Share(self.sel),
+                        });
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    fn no_db(&self) -> (String, Color) {
+        (format!("no [site.db] for {} in {}", self.site().name, tilde(&crate::config::path())), Color::Yellow)
+    }
+
+    /// Yes on the open dialog.
+    fn confirm(&mut self, term: &mut DefaultTerminal) -> Result<()> {
+        match self.modal.take() {
+            Some(Modal::Confirm { then: Pending::Refresh(i), .. }) => {
+                self.sel = i;
+                self.with_tree(term, true, |site, main, tree| db::isolate(site, main, tree, true).map(|_| ()))?;
+            }
+            Some(Modal::Confirm { then: Pending::Share(i), .. }) => {
+                let site = self.site();
+                let tree = self.rows[i].tree.clone();
+                let res = self.main().and_then(|main| db::share(&site, &main, &tree, false));
+                self.msg = match res {
+                    Ok(Some(d)) => (format!("{} uses the main database again; dropped {d}", tree.label()), Color::Green),
+                    Ok(None) => (format!("{} uses the main database again", tree.label()), Color::Green),
+                    Err(e) => (format!("{e:#}"), Color::Red),
+                };
+                self.load();
+            }
+            Some(Modal::Confirm { then: Pending::Drop(names), .. }) => {
+                let site = self.site();
+                let res = self.main().and_then(|main| {
+                    let d = db::Db::new(&site, &main)?.context("no [site.db]")?;
+                    let conn = d.connect()?;
+                    for n in &names {
+                        conn.drop_db(n)?;
+                    }
+                    Ok(())
+                });
+                self.msg = match res {
+                    Ok(()) => (format!("dropped {}", names.join(", ")), Color::Green),
+                    Err(e) => (format!("{e:#}"), Color::Red),
+                };
+                self.load();
+            }
+            Some(Modal::Add { mut draft, fields, focus, .. }) => match self.save_site(&mut draft, &fields) {
+                Ok(name) => {
+                    self.cfg = crate::config::Config::load()?;
+                    self.site = self.cfg.sites.iter().position(|s| s.name == name).unwrap_or(0);
+                    self.rows.clear();
+                    self.sel = 0;
+                    self.offset = 0;
+                    self.load();
+                    let hint = if draft.linked {
+                        String::new()
+                    } else {
+                        format!(" · the first switch links it in Herd (`herd secure {name}` once for https)")
+                    };
+                    self.msg = (format!("added {name} to {}{hint}", tilde(&crate::config::path())), Color::Green);
+                }
+                Err(e) => {
+                    self.modal = Some(Modal::Add { draft, fields, focus, error: Some(format!("{e:#}")) });
+                }
+            },
+            Some(Modal::Input { value }) => {
+                let site = self.site();
+                let branch = value.trim().to_string();
+                if branch.is_empty() {
+                    return Ok(());
+                }
+                self.select_branch = Some(branch.clone());
+                self.suspended(term, true, move || {
+                    let tree = actions::new_tree(&site, &branch, None)?;
+                    let trees = trees::list(&site)?;
+                    let main = trees.iter().find(|t| t.is_main).context("no main worktree")?;
+                    actions::setup(&site, main, &tree)?;
+                    Ok(format!("{} is ready: ⏎ serves it, i gives it its own database", tree.label()))
+                })?;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Writes the add-a-site form to the config. Re-detects copy/clone/db when the repo changed.
+    fn save_site(&self, draft: &mut Draft, fields: &[String]) -> Result<String> {
+        let split = |s: &str| s.split(';').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect();
+        let repo = fields[1].trim().to_string();
+        if repo != draft.repo {
+            let fresh = detect::detect(&self.cfg, &crate::config::expand(&repo))?;
+            draft.copy = fresh.copy;
+            draft.clone = fresh.clone;
+            draft.built = fresh.built;
+            draft.db = fresh.db;
+            draft.linked = fresh.linked;
+        }
+        draft.name = fields[0].trim().to_string();
+        draft.repo = repo;
+        draft.app = if fields[2].trim().is_empty() { ".".into() } else { fields[2].trim().to_string() };
+        draft.url = fields[3].trim().to_string();
+        draft.install = split(&fields[4]);
+        draft.build = split(&fields[5]);
+        detect::append(draft)?;
+        Ok(draft.name.clone())
     }
 
     fn main(&self) -> Result<Tree> {
@@ -343,22 +701,14 @@ impl App {
         self.read_target();
     }
 
-    /// Leaves the TUI to run a helper with its output in the terminal, then comes back.
-    fn with_tree(
-        &mut self,
-        term: &mut DefaultTerminal,
-        wait: bool,
-        f: impl FnOnce(&Site, &Tree, &Tree) -> Result<()>,
-    ) -> Result<()> {
-        let site = self.site();
-        let tree = self.rows[self.sel].tree.clone();
-        let main = self.main();
+    /// Leaves the TUI to run `f` with its output in the terminal, then comes back.
+    fn suspended(&mut self, term: &mut DefaultTerminal, wait: bool, f: impl FnOnce() -> Result<String>) -> Result<()> {
         disable_raw_mode()?;
         execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen, crossterm::cursor::Show)?;
-        let res = main.and_then(|main| f(&site, &main, &tree));
+        let res = f();
         if wait {
             match &res {
-                Ok(()) => println!("\n\x1b[32m✓ done\x1b[0m  press Enter to go back"),
+                Ok(_) => println!("\n\x1b[32m✓ done\x1b[0m  press Enter to go back"),
                 Err(e) => println!("\n\x1b[31m✗ {e:#}\x1b[0m\npress Enter to go back"),
             }
             let mut s = String::new();
@@ -368,18 +718,34 @@ impl App {
         execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)?;
         term.clear()?;
         self.msg = match res {
-            Ok(()) if wait => (format!("{}: done", tree.label()), Color::Green),
-            Ok(()) => (String::new(), Color::Reset),
+            Ok(m) if m.is_empty() => (String::new(), Color::Reset),
+            Ok(m) => (m, Color::Green),
             Err(e) => (format!("{e:#}"), Color::Red),
         };
         self.load();
         Ok(())
     }
 
+    /// `suspended` for a helper that works on the selected tree.
+    fn with_tree(
+        &mut self,
+        term: &mut DefaultTerminal,
+        wait: bool,
+        f: impl FnOnce(&Site, &Tree, &Tree) -> Result<()>,
+    ) -> Result<()> {
+        let site = self.site();
+        let tree = self.rows[self.sel].tree.clone();
+        let main = self.main();
+        self.suspended(term, wait, move || {
+            f(&site, &main?, &tree)?;
+            Ok(if wait { format!("{}: done", tree.label()) } else { String::new() })
+        })
+    }
+
     fn draw(&mut self, f: &mut Frame) {
         let site = self.site();
         let [top, link, list, detail, msg, help] =
-            Layout::vertical([Length(1), Length(2), Min(5), Length(4), Length(1), Length(1)]).areas(f.area());
+            Layout::vertical([Length(1), Length(2), Min(5), Length(5), Length(1), Length(2)]).areas(f.area());
 
         // Sites
         let [name, tabs] = Layout::horizontal([Length(5), Min(0)]).areas(top);
@@ -404,6 +770,7 @@ impl App {
         );
 
         // What the site serves now
+        let dim = Style::new().fg(Color::DarkGray);
         let host = format!(" {}.{} ", site.name, self.cfg.tld);
         let mut line = vec![Span::styled(host, Style::new().bold()), Span::raw("→ ")];
         match (&self.target, self.active) {
@@ -415,17 +782,23 @@ impl App {
             }
             (Some(p), None) => {
                 line.push(Span::styled(tilde(p), Style::new().fg(Color::Yellow)));
-                line.push(Span::styled("  (not one of these worktrees)", Style::new().fg(Color::DarkGray)));
+                line.push(Span::styled("  (not one of these worktrees)", dim));
             }
         }
-        let url = Line::from(Span::styled(
-            format!(" {}", site.open_url(&self.cfg.tld)),
-            Style::new().fg(Color::DarkGray),
-        ));
-        f.render_widget(Paragraph::new(vec![Line::from(line), url]), link);
+        let mut second = vec![Span::styled(format!(" {}", site.open_url(&self.cfg.tld)), dim)];
+        if !self.orphans.is_empty() {
+            second.push(Span::styled(
+                format!(
+                    "   ⚠ {} database(s) of removed worktrees: X drops them",
+                    self.orphans.len()
+                ),
+                Style::new().fg(Color::Yellow),
+            ));
+        }
+        f.render_widget(Paragraph::new(vec![Line::from(line), Line::from(second)]), link);
 
         // Worktrees
-        let block = Block::bordered().title(" worktrees ").border_style(Style::new().fg(Color::DarkGray));
+        let block = Block::bordered().title(" worktrees ").border_style(dim);
         let inner = list.inner(Margin::new(1, 1));
         self.hits.rows = Rect { y: inner.y + 1, height: inner.height.saturating_sub(1), ..inner };
         if let Some(err) = &self.error {
@@ -450,6 +823,13 @@ impl App {
                     0 => Cell::from("–").fg(Color::DarkGray),
                     c => Cell::from(c.to_string()).fg(Color::Yellow),
                 };
+                let db = match &r.db {
+                    DbView::Off | DbView::NoFile => Cell::from("–").fg(Color::DarkGray),
+                    DbView::Main => Cell::from("main").fg(Color::DarkGray),
+                    DbView::Own(_) => Cell::from("own").fg(Color::Cyan),
+                    DbView::Missing(_) => Cell::from("gone").fg(Color::Red),
+                    DbView::Other(_) => Cell::from("other").fg(Color::Yellow),
+                };
                 Row::new(vec![
                     Cell::from(if active { "●" } else { " " }).fg(Color::Green),
                     Cell::from(label),
@@ -458,13 +838,25 @@ impl App {
                     flag(r.info.vendor),
                     flag(r.info.node),
                     flag(r.info.built),
+                    db,
                     changes,
                     Cell::from(r.info.age.clone()).fg(Color::DarkGray),
                 ])
             });
-            let header = Row::new(["", "tree", "branch", "env", "vendor", "node", "built", "chg", "commit"])
-                .style(Style::new().fg(Color::DarkGray));
-            let widths = [Length(1), Min(16), Min(16), Length(3), Length(6), Length(4), Length(5), Length(4), Length(12)];
+            let header = Row::new(["", "tree", "branch", "env", "vendor", "node", "built", "db", "chg", "commit"])
+                .style(dim);
+            let widths = [
+                Length(1),
+                Min(16),
+                Min(16),
+                Length(3),
+                Length(6),
+                Length(4),
+                Length(5),
+                Length(5),
+                Length(4),
+                Length(12),
+            ];
             let table = Table::new(rows, widths)
                 .header(header)
                 .block(block)
@@ -477,43 +869,188 @@ impl App {
         }
 
         // Selected tree
-        let dim = Style::new().fg(Color::DarkGray);
         let details = match self.rows.get(self.sel) {
             Some(r) => {
                 let app = r.tree.app.as_deref().map(tilde).unwrap_or_else(|| "no app folder".into());
                 let head = &r.tree.head[..r.tree.head.len().min(7)];
+                let main = self.db_main.clone().unwrap_or_default();
+                let file = site.db.as_ref().map(|d| d.file.clone()).unwrap_or_default();
+                let db_line = match (&self.db_err, &r.db) {
+                    (_, DbView::Off) => Line::from(Span::styled("database: not managed (no [site.db] in the hop config)", dim)),
+                    (_, DbView::NoFile) => Line::from(Span::styled(format!("database: no {file} yet (s sets the tree up)"), dim)),
+                    (Some(e), _) => Line::from(Span::styled(format!("database: {e}"), Style::new().fg(Color::Red))),
+                    (_, DbView::Main) => Line::from(vec![
+                        Span::styled("database ", dim),
+                        Span::raw(main),
+                        Span::styled(if r.tree.is_main { "" } else { "  (shared with main · i gives it its own)" }, dim),
+                    ]),
+                    (_, DbView::Own(n)) => Line::from(vec![
+                        Span::styled("database ", dim),
+                        Span::styled(n.clone(), Style::new().fg(Color::Cyan)),
+                        Span::styled(format!("  (own copy of {main} · I shares main again)"), dim),
+                    ]),
+                    (_, DbView::Missing(n)) => Line::from(vec![
+                        Span::styled("database ", dim),
+                        Span::styled(n.clone(), Style::new().fg(Color::Red)),
+                        Span::styled("  (missing on the server · i copies main into it)", dim),
+                    ]),
+                    (_, DbView::Other(n)) => Line::from(vec![Span::styled("database ", dim), Span::raw(n.clone())]),
+                };
                 vec![
                     Line::from(vec![Span::styled("serves ", dim), Span::raw(app)]),
                     Line::from(vec![
                         Span::styled(format!("{head} "), Style::new().fg(Color::Yellow)),
                         Span::raw(r.info.subject.clone()),
                     ]),
+                    db_line,
                 ]
             }
             None => vec![],
         };
-        f.render_widget(
-            Paragraph::new(details).block(Block::bordered().border_style(Style::new().fg(Color::DarkGray))),
-            detail,
-        );
+        f.render_widget(Paragraph::new(details).block(Block::bordered().border_style(dim)), detail);
 
         f.render_widget(Span::styled(format!(" {}", self.msg.0), Style::new().fg(self.msg.1)), msg);
 
         // Bottom bar: every item is a button
         let git_app = self.cfg.git_app.to_lowercase();
-        let mut spans = vec![];
         self.hits.bar.clear();
-        let mut x = help.x;
-        for &(k, label, act) in BAR {
-            let label = if act == Act::GitApp { git_app.as_str() } else { label };
-            let key = Span::styled(format!(" {k} "), Style::new().fg(Color::Cyan).bold());
-            let text = Span::styled(label, dim);
-            let w = (key.width() + text.width()) as u16;
-            self.hits.bar.push((Rect::new(x, help.y, w, 1).intersection(help), act));
-            x = x.saturating_add(w);
-            spans.push(key);
-            spans.push(text);
+        for (row, items) in BAR.iter().enumerate() {
+            let y = help.y + row as u16;
+            if y >= help.bottom() {
+                break;
+            }
+            let mut spans = vec![];
+            let mut x = help.x;
+            for &(k, label, act) in items.iter() {
+                let label = if act == Act::GitApp { git_app.as_str() } else { label };
+                let key_style = if act == Act::DropOrphans && !self.orphans.is_empty() {
+                    Style::new().fg(Color::Yellow).bold()
+                } else {
+                    Style::new().fg(Color::Cyan).bold()
+                };
+                let key = Span::styled(format!(" {k} "), key_style);
+                let text = Span::styled(label, dim);
+                let w = (key.width() + text.width()) as u16;
+                self.hits.bar.push((Rect::new(x, y, w, 1).intersection(help), act));
+                x = x.saturating_add(w);
+                spans.push(key);
+                spans.push(text);
+            }
+            f.render_widget(Line::from(spans), Rect { y, height: 1, ..help });
         }
-        f.render_widget(Line::from(spans), help);
+
+        self.draw_modal(f);
+    }
+
+    fn draw_modal(&mut self, f: &mut Frame) {
+        let Some(modal) = &self.modal else {
+            self.hits.yes = Rect::default();
+            self.hits.no = Rect::default();
+            return;
+        };
+        if let Modal::Add { draft, fields, focus, error } = modal {
+            let (draft, fields, focus, error) = (draft.clone(), fields.clone(), *focus, error.clone());
+            self.draw_add(f, &draft, &fields, focus, error.as_deref());
+            return;
+        }
+        self.hits.fields.clear();
+        let site = self.site();
+        let (title, body, yes, no) = match modal {
+            Modal::Confirm { text, .. } => (" confirm ".to_string(), text.clone(), " y  yes ", " n  no "),
+            Modal::Add { .. } => unreachable!(),
+            Modal::Input { value } => {
+                let base = actions::default_base(&site).unwrap_or_else(|| "HEAD".into());
+                (
+                    format!(" new {} worktree ", site.name),
+                    format!("branch: {value}█\n\nstarts from {base}, then gets set up (config, dependencies, build)"),
+                    " ⏎  create ",
+                    " esc  cancel ",
+                )
+            }
+        };
+        let area = f.area();
+        let width = area.width.saturating_sub(4).min(76);
+        let lines = body.lines().count() as u16;
+        let height = (lines + 4).min(area.height);
+        let r = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height.saturating_sub(height)) / 2, width, height);
+        f.render_widget(Clear, r);
+        let block = Block::bordered().title(title).border_style(Style::new().fg(Color::Cyan));
+        let inner = block.inner(r);
+        f.render_widget(block, r);
+        let [text, buttons] = Layout::vertical([Min(1), Length(1)]).areas(inner);
+        f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), text);
+        let yes_w = Span::raw(yes).width() as u16;
+        let no_w = Span::raw(no).width() as u16;
+        self.hits.yes = Rect::new(buttons.x + 1, buttons.y, yes_w, 1).intersection(buttons);
+        self.hits.no = Rect::new(buttons.x + 3 + yes_w, buttons.y, no_w, 1).intersection(buttons);
+        f.render_widget(Span::styled(yes, Style::new().fg(Color::Black).bg(Color::Cyan).bold()), self.hits.yes);
+        f.render_widget(Span::styled(no, Style::new().fg(Color::Black).bg(Color::Gray)), self.hits.no);
+    }
+
+    fn draw_add(&mut self, f: &mut Frame, draft: &Draft, fields: &[String], focus: usize, error: Option<&str>) {
+        let area = f.area();
+        let width = area.width.saturating_sub(4).min(96);
+        let height = (ADD_FIELDS.len() as u16 + 9).min(area.height);
+        let r = Rect::new(area.x + (area.width - width) / 2, area.y + area.height.saturating_sub(height) / 2, width, height);
+        f.render_widget(Clear, r);
+        let block = Block::bordered().title(" add a site ").border_style(Style::new().fg(Color::Cyan));
+        let inner = block.inner(r);
+        f.render_widget(block, r);
+        let dim = Style::new().fg(Color::DarkGray);
+        self.hits.fields.clear();
+        for (i, label) in ADD_FIELDS.iter().enumerate() {
+            let y = inner.y + i as u16;
+            if y >= inner.bottom() {
+                break;
+            }
+            let row = Rect::new(inner.x, y, inner.width, 1);
+            self.hits.fields.push(row);
+            let focused = i == focus;
+            let value = if focused { format!("{}█", fields[i]) } else { fields[i].clone() };
+            let hint = match (*label, fields[i].is_empty()) {
+                ("url", true) => "  optional, e.g. your tunnel; default https://<name>.test",
+                ("name", _) if draft.linked => "  (Herd link exists)",
+                _ => "",
+            };
+            let style = if focused { Style::new().bg(Color::Rgb(45, 50, 62)) } else { Style::new() };
+            f.render_widget(
+                Line::from(vec![
+                    Span::styled(format!(" {label:<8} "), if focused { Style::new().fg(Color::Cyan).bold() } else { dim }),
+                    Span::raw(value),
+                    Span::styled(hint, dim),
+                ])
+                .style(style),
+                row,
+            );
+        }
+        let mut also = vec![];
+        if !draft.copy.is_empty() {
+            also.push(format!("copies {}", draft.copy.join(", ")));
+        }
+        if !draft.clone.is_empty() {
+            also.push(format!("clones {}", draft.clone.join(", ")));
+        }
+        also.push(match &draft.db {
+            Some(d) => format!("database: {} in {}", d.name, d.file),
+            None => "no database settings found (add [site.db] later)".into(),
+        });
+        let y = inner.y + ADD_FIELDS.len() as u16 + 1;
+        let notes = vec![
+            Line::from(Span::styled(format!(" also {}", also.join(" · ")), dim)),
+            Line::from(Span::styled(" ⇥/↑↓ move between fields · install and build take several commands split by ;", dim)),
+            match error {
+                Some(e) => Line::from(Span::styled(format!(" {e}"), Style::new().fg(Color::Red))),
+                None => Line::from(""),
+            },
+        ];
+        f.render_widget(Paragraph::new(notes).wrap(Wrap { trim: false }), Rect::new(inner.x, y, inner.width, 3).intersection(inner));
+        let by = inner.bottom().saturating_sub(1);
+        let (yes, no) = (" ⏎  save ", " esc  cancel ");
+        let yes_w = Span::raw(yes).width() as u16;
+        let no_w = Span::raw(no).width() as u16;
+        self.hits.yes = Rect::new(inner.x + 1, by, yes_w, 1).intersection(inner);
+        self.hits.no = Rect::new(inner.x + 3 + yes_w, by, no_w, 1).intersection(inner);
+        f.render_widget(Span::styled(yes, Style::new().fg(Color::Black).bg(Color::Cyan).bold()), self.hits.yes);
+        f.render_widget(Span::styled(no, Style::new().fg(Color::Black).bg(Color::Gray)), self.hits.no);
     }
 }

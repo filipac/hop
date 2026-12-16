@@ -46,32 +46,33 @@ pub fn point(cfg: &Config, site: &Site, app: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Sends SIGUSR2 (graceful reload) to every running Herd PHP-FPM master, found through
-/// Herd's PID files and checked against `ps` so a stale PID never hits another process.
-/// Returns the PHP versions reloaded.
-pub fn reload_fpm(cfg: &Config) -> Vec<String> {
+/// Herd's running PHP-FPM masters, as (PHP version, PID): found through Herd's PID files
+/// and checked against `ps`, so a stale PID never points at another process.
+pub fn fpm(cfg: &Config) -> Vec<(String, i32)> {
     let dir = expand(&cfg.herd_pids);
     let Ok(entries) = fs::read_dir(&dir) else { return vec![] };
     let masters = fpm_masters();
     let mut files: Vec<_> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
-    let mut done = vec![];
-    for f in files {
-        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(ver) = name.strip_prefix("fpm-").and_then(|s| s.strip_suffix(".pid")) else {
-            continue;
-        };
-        let Some(pid) = fs::read_to_string(&f).ok().and_then(|s| s.trim().parse::<i32>().ok()) else {
-            continue;
-        };
-        if !masters.contains(&pid) {
-            continue;
-        }
-        if unsafe { libc::kill(pid, libc::SIGUSR2) } == 0 {
-            done.push(ver.replace('_', "."));
-        }
-    }
-    done
+    files
+        .iter()
+        .filter_map(|f| {
+            let name = f.file_name()?.to_string_lossy().into_owned();
+            let ver = name.strip_prefix("fpm-")?.strip_suffix(".pid")?.replace('_', ".");
+            let pid = fs::read_to_string(f).ok()?.trim().parse::<i32>().ok()?;
+            masters.contains(&pid).then_some((ver, pid))
+        })
+        .collect()
+}
+
+/// Sends SIGUSR2 (graceful reload) to every running Herd PHP-FPM master. Returns the
+/// PHP versions reloaded.
+pub fn reload_fpm(cfg: &Config) -> Vec<String> {
+    fpm(cfg)
+        .into_iter()
+        .filter(|(_, pid)| unsafe { libc::kill(*pid, libc::SIGUSR2) } == 0)
+        .map(|(v, _)| v)
+        .collect()
 }
 
 fn fpm_masters() -> Vec<i32> {
