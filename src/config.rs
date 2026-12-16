@@ -67,11 +67,26 @@ pub struct Site {
     /// in, and {force} becomes --force when the tree has uncommitted changes you agreed to lose.
     #[serde(default = "default_remove")]
     pub remove: String,
+    /// The command `hop new` / `clone` runs when the branch already exists locally:
+    /// a worktree that checks it out ({repo}, {branch}, {path}).
+    #[serde(default = "default_checkout")]
+    pub checkout: String,
+    /// The command that deletes a branch, when you remove its worktree and ask for that.
+    #[serde(default = "default_delete_branch")]
+    pub delete_branch: String,
     /// Where `hop new` puts a worktree ({slug}: the branch as a folder name).
     /// Default: next to the repo, `<repo folder>-{slug}`.
     pub worktrees: Option<String>,
     /// What new branches start from. Default: origin's default branch.
     pub base: Option<String>,
+}
+
+fn default_checkout() -> String {
+    "git worktree add {path} {branch}".into()
+}
+
+fn default_delete_branch() -> String {
+    "git branch -D {branch}".into()
 }
 
 fn default_remove() -> String {

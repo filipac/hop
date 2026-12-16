@@ -24,7 +24,8 @@ hop: point a Herd site at any git worktree of its repo
 
   hop add [dir]             add the repo you are in (or dir) as a site: detects the app
                             folder, Herd link, install/build commands and database keys
-  hop new <site> <branch>   make a worktree on a new branch and set it up
+  hop new <site> <branch>   make a worktree for the branch and set it up: a new branch from
+                            origin's default branch, or a checkout of an existing one
                             (--from <base>, --no-setup, -i own database, --switch)
   hop clone <site> <branch> make a worktree and copy every gitignored file of the main
                             checkout into it (vendor, node_modules, .env, storage…) instead
@@ -33,7 +34,8 @@ hop: point a Herd site at any git worktree of its repo
   hop untracked [site] [tree] the same copy into an existing worktree (--all)
   hop rm  <site> <tree>     remove a worktree (its branch stays) and drop its own database;
                             serves main first if the site serves it. --force when it has
-                            uncommitted changes (they are lost), --keep-db, -y skips the question
+                            uncommitted changes (they are lost), --keep-db, -y skips the question,
+                            -D / --delete-branch deletes the branch too
 
   hop setup [site] [tree]   copy config, clone + install dependencies, build assets
   hop env   [site] [tree]   copy the gitignored config (.env…) from the main tree
@@ -88,6 +90,7 @@ struct Opts {
     keep: bool,
     keep_db: bool,
     force: bool,
+    delete_branch: bool,
     no_setup: bool,
     switch: bool,
     all: bool,
@@ -113,6 +116,7 @@ fn run() -> Result<()> {
         keep: take(&mut args, &["--keep"]),
         keep_db: take(&mut args, &["--keep-db"]),
         force: take(&mut args, &["--force"]),
+        delete_branch: take(&mut args, &["-D", "--delete-branch"]),
         no_setup: take(&mut args, &["--no-setup"]),
         switch: take(&mut args, &["--switch"]),
         all: take(&mut args, &["--all"]),
@@ -226,6 +230,7 @@ pub struct Removal {
     pub serves: bool,
     pub db: Option<String>,
     pub changes: usize,
+    pub branch: Option<(String, actions::BranchState)>,
 }
 
 pub fn removal(cfg: &Config, site: &Site, trees: &[Tree], tree: &Tree) -> Removal {
@@ -234,12 +239,21 @@ pub fn removal(cfg: &Config, site: &Site, trees: &[Tree], tree: &Tree) -> Remova
         .ok()
         .and_then(|m| db::Db::new(site, m).ok().flatten())
         .and_then(|d| d.of(site, tree).filter(|n| d.is_fork(n)));
-    Removal { serves, db, changes: trees::info(site, tree).changes }
+    let branch = tree.branch.clone().and_then(|b| actions::branch_state(site, &b).map(|s| (b, s)));
+    Removal { serves, db, changes: trees::info(site, tree).changes, branch }
 }
 
 /// Removes the tree: serves main first if needed, runs the site's `remove` command, then drops
 /// the tree's own database (after the removal worked). Returns what it did.
-pub fn remove(cfg: &Config, site: &Site, trees: &[Tree], tree: &Tree, force: bool, keep_db: bool) -> Result<Vec<String>> {
+pub fn remove(
+    cfg: &Config,
+    site: &Site,
+    trees: &[Tree],
+    tree: &Tree,
+    force: bool,
+    keep_db: bool,
+    delete_branch: bool,
+) -> Result<Vec<String>> {
     let r = removal(cfg, site, trees, tree);
     let main = main_tree(trees)?;
     let mut done = vec![];
@@ -248,7 +262,13 @@ pub fn remove(cfg: &Config, site: &Site, trees: &[Tree], tree: &Tree, force: boo
         done.push(format!("{}.{} serves {} again", site.name, cfg.tld, main.label()));
     }
     actions::remove_tree(site, tree, force)?;
-    done.push(format!("removed {} (branch {} kept)", tilde(&tree.root), tree.branch_label()));
+    match (&tree.branch, delete_branch) {
+        (Some(b), true) => {
+            actions::delete_branch(site, b)?;
+            done.push(format!("removed {} and deleted branch {b}", tilde(&tree.root)));
+        }
+        _ => done.push(format!("removed {} (branch {} kept)", tilde(&tree.root), tree.branch_label())),
+    }
     if let (Some(name), false) = (&r.db, keep_db) {
         let d = db::Db::new(site, main)?.context("no [site.db]")?;
         d.connect()?.drop_db(name)?;
@@ -270,7 +290,13 @@ fn rm_cli(cfg: &Config, site: &Site, trees: &[Tree], i: usize, o: &Opts) -> Resu
             r.changes
         );
     }
-    println!("remove {} ({}), keeping its branch", tilde(&tree.root), tree.branch_label());
+    let keep = if o.delete_branch { "and delete its branch" } else { "keeping its branch" };
+    println!("remove {} ({}), {keep}", tilde(&tree.root), tree.branch_label());
+    if let Some((b, st)) = &r.branch {
+        let (line, loses) = st.describe(b);
+        let line = if o.delete_branch && loses { format!("{line}: deleting loses them") } else { line };
+        println!("  {}", if o.delete_branch && loses { actions::paint("31", &line) } else { line });
+    }
     if r.serves {
         println!("  {}.{} serves it: switches to the main tree first", site.name, cfg.tld);
     }
@@ -283,7 +309,7 @@ fn rm_cli(cfg: &Config, site: &Site, trees: &[Tree], i: usize, o: &Opts) -> Resu
     if !o.yes && !doctor::ask("Go ahead?") {
         return Ok(());
     }
-    for line in remove(cfg, site, trees, tree, r.changes > 0, o.keep_db)? {
+    for line in remove(cfg, site, trees, tree, r.changes > 0, o.keep_db, o.delete_branch)? {
         println!("{line}");
     }
     Ok(())

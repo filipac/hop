@@ -80,11 +80,23 @@ git_app    = "Fork"   # the app `f` / `hop fork` opens a worktree in (open -a <g
 # …
 new       = "git worktree add --no-track -b {branch} {path} {base}"   # how `hop new` makes a worktree
 remove    = "git worktree remove {force} {path}"   # how `hop rm` / x removes one ({force}: --force when you agreed to lose changes)
+checkout  = "git worktree add {path} {branch}"     # `hop new` / `clone` for a branch that already exists
+delete_branch = "git branch -D {branch}"           # x → b, `hop rm -D`
 worktrees = "~/Code/shop-{slug}"   # where; default next to the repo, <repo folder>-{slug}
 base      = "origin/main"          # what new branches start from; default origin's default branch
 ```
 
-With GitButler, use `new = "but -C {repo} worktree new {branch} -A {base}"` and `remove = "but -C {repo} worktree remove {force} {path}"`. hop finds the new worktree by its branch, wherever the command put it.
+With GitButler, use `new = "but -C {repo} worktree new {branch} -A {base}"`, `checkout = "but -C {repo} worktree new {branch}"`, `remove = "but -C {repo} worktree remove {force} {path}"` and `delete_branch = "but -C {repo} branch delete {branch}"`.
+
+`hop new` / `clone` take a branch name in three ways:
+
+- A new name makes a new branch from the base.
+- A local branch that no worktree has is checked out, so you can pick up a branch after removing its worktree.
+- A branch that is only on origin (one an agent pushed, say) gets a local branch that starts there.
+
+The TUI dialog says which one it will be as you type. A branch that another worktree has checked out is refused.
+
+Removing a worktree keeps its branch. To delete the branch too, press `b` instead of `y` in the TUI, or pass `-D` to `hop rm`. The question says whether the branch has commits that are not in the base and not pushed, so you know if deleting it loses work. hop finds the new worktree by its branch, wherever the command put it.
 
 ## Use
 
@@ -98,6 +110,7 @@ hop ls                   # what every site serves, and what each worktree is mis
 
 hop new shop fix-login -i --switch   # new worktree on a new branch, set up, own database, served
 hop rm  shop fix-login               # remove it (branch kept), drop its database, serve main if it was served
+hop rm  shop fix-login -D            # … and delete the branch too
 hop clone blog redesign --switch     # new worktree + a copy of every gitignored file of main, no setup needed
 hop untracked [site] [tree]          # the same copy into an existing worktree (--all: untracked files too)
 

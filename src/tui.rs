@@ -110,14 +110,16 @@ struct Entry {
 }
 
 enum Pending {
-    Remove(usize, bool),
+    /// tree, force (lose uncommitted changes), delete the branch too
+    Remove(usize, bool, bool),
     Refresh(usize),
     Share(usize),
     Drop(Vec<String>),
 }
 
 enum Modal {
-    Confirm { text: String, then: Pending },
+    /// `alt` is a third choice (b): for removal, also delete the branch.
+    Confirm { text: String, then: Pending, alt: Option<Pending> },
     /// Branch name for a new worktree; `clone` copies untracked files instead of setup.
     Input { value: String, clone: bool },
     /// The add-a-site form: name, repo, app, url, install, build.
@@ -134,6 +136,7 @@ struct Hits {
     bar: Vec<(Rect, Act)>,
     yes: Rect,
     no: Rect,
+    alt: Rect,
     fields: Vec<Rect>,
 }
 
@@ -372,8 +375,9 @@ impl App {
 
     fn modal_key(&mut self, k: KeyEvent, term: &mut DefaultTerminal) -> Result<()> {
         match self.modal.as_mut() {
-            Some(Modal::Confirm { .. }) => match k.code {
+            Some(Modal::Confirm { alt, .. }) => match k.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => return self.confirm(term),
+                KeyCode::Char('b') | KeyCode::Char('B') if alt.is_some() => return self.confirm_alt(term),
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
                     self.modal = None;
                     self.msg = ("cancelled".into(), Color::DarkGray);
@@ -424,6 +428,8 @@ impl App {
                     }
                 } else if self.hits.yes.contains(pos) {
                     return self.confirm(term);
+                } else if self.hits.alt.contains(pos) {
+                    return self.confirm_alt(term);
                 } else if self.hits.no.contains(pos) {
                     self.modal = None;
                     self.msg = ("cancelled".into(), Color::DarkGray);
@@ -506,6 +512,7 @@ impl App {
                             list.join("\n")
                         ),
                         then: Pending::Drop(names),
+                        alt: None,
                     });
                 }
             }
@@ -519,7 +526,11 @@ impl App {
                 } else {
                     let trees: Vec<Tree> = self.rows.iter().map(|r| r.tree.clone()).collect();
                     let r = crate::removal(&self.cfg, &site, &trees, &tree);
-                    let mut text = format!("Remove the worktree {} ({})?\n{}\n\n· its branch stays", tree.label(), tree.branch_label(), tilde(&tree.root));
+                    let mut text = format!("Remove the worktree {} ({})?\n{}\n", tree.label(), tree.branch_label(), tilde(&tree.root));
+                    if let Some((b, st)) = &r.branch {
+                        let (line, loses) = st.describe(b);
+                        text += &format!("\n· {line}{}", if loses { " (b would lose them)" } else { "" });
+                    }
                     if r.serves {
                         text += &format!("\n· {}.{} serves it: it switches to the main tree first", site.name, self.cfg.tld);
                     }
@@ -529,7 +540,9 @@ impl App {
                     if r.changes > 0 {
                         text += &format!("\n· ⚠ it has {} uncommitted change(s): they are lost", r.changes);
                     }
-                    self.modal = Some(Modal::Confirm { text, then: Pending::Remove(self.sel, r.changes > 0) });
+                    let force = r.changes > 0;
+                    let alt = tree.branch.is_some().then_some(Pending::Remove(self.sel, force, true));
+                    self.modal = Some(Modal::Confirm { text, then: Pending::Remove(self.sel, force, false), alt });
                 }
             }
             Act::Main => {
@@ -582,6 +595,7 @@ impl App {
                         self.modal = Some(Modal::Confirm {
                             text: format!("{label} already has its own database {n}.\n\nReplace it with a fresh copy of {main}?"),
                             then: Pending::Refresh(self.sel),
+                            alt: None,
                         })
                     }
                     _ => self.with_tree(term, true, |site, main, tree| db::isolate(site, main, tree, false).map(|_| ()))?,
@@ -603,6 +617,7 @@ impl App {
                         self.modal = Some(Modal::Confirm {
                             text: format!("Point {} back at {main}{drop}?", r.tree.label()),
                             then: Pending::Share(self.sel),
+                            alt: None,
                         });
                     }
                 }
@@ -618,11 +633,11 @@ impl App {
     /// Yes on the open dialog.
     fn confirm(&mut self, term: &mut DefaultTerminal) -> Result<()> {
         match self.modal.take() {
-            Some(Modal::Confirm { then: Pending::Remove(i, force), .. }) => {
+            Some(Modal::Confirm { then: Pending::Remove(i, force, delete_branch), .. }) => {
                 let site = self.site();
                 let trees: Vec<Tree> = self.rows.iter().map(|r| r.tree.clone()).collect();
                 let tree = trees[i].clone();
-                self.msg = match crate::remove(&self.cfg, &site, &trees, &tree, force, false) {
+                self.msg = match crate::remove(&self.cfg, &site, &trees, &tree, force, false, delete_branch) {
                     Ok(done) => (done.join(" · "), Color::Green),
                     Err(e) => (format!("{e:#}"), Color::Red),
                 };
@@ -699,6 +714,15 @@ impl App {
                 })?;
             }
             None => {}
+        }
+        Ok(())
+    }
+
+    /// The third choice (b) on a dialog that has one.
+    fn confirm_alt(&mut self, term: &mut DefaultTerminal) -> Result<()> {
+        if let Some(Modal::Confirm { text, alt: Some(alt), .. }) = self.modal.take() {
+            self.modal = Some(Modal::Confirm { text, then: alt, alt: None });
+            return self.confirm(term);
         }
         Ok(())
     }
@@ -1013,7 +1037,12 @@ impl App {
         }
         self.hits.fields.clear();
         let site = self.site();
+        let mut alt_label: Option<&str> = None;
         let (title, body, yes, no) = match modal {
+            Modal::Confirm { text, alt: Some(_), .. } => {
+                alt_label = Some(" b  delete branch too ");
+                (" confirm ".to_string(), text.clone(), " y  keep branch ", " n  cancel ")
+            }
             Modal::Confirm { text, .. } => (" confirm ".to_string(), text.clone(), " y  yes ", " n  no "),
             Modal::Add { .. } => unreachable!(),
             Modal::Input { value, clone } => {
@@ -1023,9 +1052,12 @@ impl App {
                 } else {
                     "then gets set up (config, dependencies, build)"
                 };
+                let (hint, ok) = actions::branch_hint(&site, value);
+                let hint = if value.trim().is_empty() { format!("a new branch starts from {base}") } else { hint };
+                let mark = if ok { "" } else { "✗ " };
                 (
                     format!(" {} {} worktree ", if *clone { "clone a" } else { "new" }, site.name),
-                    format!("branch: {value}█\n\nstarts from {base}, {then}"),
+                    format!("branch: {value}█\n{mark}{hint}\n\nthe worktree {then}"),
                     " ⏎  create ",
                     " esc  cancel ",
                 )
@@ -1046,8 +1078,17 @@ impl App {
         f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), text);
         let yes_w = Span::raw(yes).width() as u16;
         let no_w = Span::raw(no).width() as u16;
-        self.hits.yes = Rect::new(buttons.x + 1, buttons.y, yes_w, 1).intersection(buttons);
-        self.hits.no = Rect::new(buttons.x + 3 + yes_w, buttons.y, no_w, 1).intersection(buttons);
+        let mut x = buttons.x + 1;
+        self.hits.yes = Rect::new(x, buttons.y, yes_w, 1).intersection(buttons);
+        x += yes_w + 2;
+        self.hits.alt = Rect::default();
+        if let Some(a) = alt_label {
+            let w = Span::raw(a).width() as u16;
+            self.hits.alt = Rect::new(x, buttons.y, w, 1).intersection(buttons);
+            f.render_widget(Span::styled(a, Style::new().fg(Color::Black).bg(Color::Yellow).bold()), self.hits.alt);
+            x += w + 2;
+        }
+        self.hits.no = Rect::new(x, buttons.y, no_w, 1).intersection(buttons);
         f.render_widget(Span::styled(yes, Style::new().fg(Color::Black).bg(Color::Cyan).bold()), self.hits.yes);
         f.render_widget(Span::styled(no, Style::new().fg(Color::Black).bg(Color::Gray)), self.hits.no);
     }

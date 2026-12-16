@@ -305,7 +305,94 @@ pub fn remove_tree(site: &Site, tree: &Tree, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Makes a worktree on a new branch with the site's `new` command, and returns it.
+/// What a branch name means for a new worktree.
+pub enum BranchKind {
+    /// No such branch: a new one, from the base.
+    New,
+    /// A local branch no worktree has: the worktree checks it out.
+    Local,
+    /// Checked out in that worktree already; git allows a branch in one worktree only.
+    CheckedOut(PathBuf),
+    /// Only on origin (an agent pushed it, say): a new local branch starts there.
+    Remote(String),
+}
+
+pub fn branch_kind(site: &Site, branch: &str) -> BranchKind {
+    let repo = site.repo_path();
+    let has = |r: &str| trees::git(&repo, &["show-ref", "--verify", "--quiet", r]).is_ok();
+    if has(&format!("refs/heads/{branch}")) {
+        if let Ok(ts) = trees::list(site) {
+            if let Some(t) = ts.iter().find(|t| t.branch.as_deref() == Some(branch)) {
+                return BranchKind::CheckedOut(t.root.clone());
+            }
+        }
+        return BranchKind::Local;
+    }
+    if has(&format!("refs/remotes/origin/{branch}")) {
+        return BranchKind::Remote(format!("origin/{branch}"));
+    }
+    BranchKind::New
+}
+
+/// A line for the new-worktree dialog: what happens with this branch name.
+pub fn branch_hint(site: &Site, branch: &str) -> (String, bool) {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return (String::new(), true);
+    }
+    let base = default_base(site).unwrap_or_else(|| "HEAD".into());
+    match branch_kind(site, branch) {
+        BranchKind::New => (format!("new branch {branch}, from {base}"), true),
+        BranchKind::Local => (format!("branch {branch} exists: the worktree checks it out"), true),
+        BranchKind::Remote(r) => (format!("{branch} is on origin only: a local branch starts from {r}"), true),
+        BranchKind::CheckedOut(p) => (format!("{branch} is checked out in {}: pick that tree instead", tilde(&p)), false),
+    }
+}
+
+/// How far a branch is from the base and from its copy on origin, for the removal question.
+pub struct BranchState {
+    pub ahead: usize,
+    pub pushed: bool,
+    pub base: String,
+}
+
+impl BranchState {
+    /// A line for the question, and whether deleting the branch would lose commits.
+    pub fn describe(&self, branch: &str) -> (String, bool) {
+        if self.ahead == 0 {
+            (format!("branch {branch} has nothing that is not in {}", self.base), false)
+        } else if self.pushed {
+            (format!("branch {branch}: {} commit(s) not in {}, all pushed to origin/{branch}", self.ahead, self.base), false)
+        } else {
+            (format!("branch {branch}: {} commit(s) not in {} and not pushed", self.ahead, self.base), true)
+        }
+    }
+}
+
+pub fn branch_state(site: &Site, branch: &str) -> Option<BranchState> {
+    let repo = site.repo_path();
+    let base = default_base(site).unwrap_or_else(|| "HEAD".into());
+    let ahead = trees::git(&repo, &["rev-list", "--count", &format!("{base}..{branch}")]).ok()?.trim().parse().ok()?;
+    let pushed = trees::git(&repo, &["merge-base", "--is-ancestor", branch, &format!("origin/{branch}")]).is_ok();
+    Some(BranchState { ahead, pushed, base })
+}
+
+/// Runs the site's `delete_branch` command.
+pub fn delete_branch(site: &Site, branch: &str) -> Result<()> {
+    let repo = site.repo_path();
+    let cmd = site.delete_branch.replace("{repo}", &sq(&repo.to_string_lossy())).replace("{branch}", &sq(branch));
+    let out = Command::new("/bin/sh").arg("-c").arg(&cmd).current_dir(&repo).output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let msg = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout).into_owned() } else { err.into_owned() };
+        bail!("`{cmd}` failed: {}", msg.trim());
+    }
+    Ok(())
+}
+
+/// Makes a worktree for the branch and returns it: a new branch with the site's `new` command,
+/// or, when the branch exists, a checkout of it (`checkout`; a branch only on origin starts
+/// from there).
 pub fn new_tree(site: &Site, branch: &str, base: Option<&str>) -> Result<Tree> {
     let branch = branch.trim();
     let repo = site.repo_path();
@@ -332,9 +419,18 @@ pub fn new_tree(site: &Site, branch: &str, base: Option<&str>) -> Result<Tree> {
             repo.parent().unwrap_or(&repo).join(format!("{name}-{slug}"))
         }
     };
-    let base = base.map(str::to_string).or_else(|| default_base(site)).unwrap_or_else(|| "HEAD".into());
-    let cmd = site
-        .new
+    let (template, base) = match branch_kind(site, branch) {
+        BranchKind::CheckedOut(p) => {
+            bail!("branch {branch} is checked out in {} already; pick that tree instead", tilde(&p))
+        }
+        BranchKind::Local => (&site.checkout, String::new()),
+        BranchKind::Remote(r) => (&site.new, r),
+        BranchKind::New => (
+            &site.new,
+            base.map(str::to_string).or_else(|| default_base(site)).unwrap_or_else(|| "HEAD".into()),
+        ),
+    };
+    let cmd = template
         .replace("{repo}", &sq(&repo.to_string_lossy()))
         .replace("{branch}", &sq(branch))
         .replace("{path}", &sq(&path.to_string_lossy()))
