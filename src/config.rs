@@ -63,11 +63,19 @@ pub struct Site {
     /// are filled in, shell-quoted. hop then finds the worktree by its branch.
     #[serde(default = "default_new")]
     pub new: String,
+    /// The command `hop rm` / `x` runs to remove a worktree; {repo}, {path}, {branch} are filled
+    /// in, and {force} becomes --force when the tree has uncommitted changes you agreed to lose.
+    #[serde(default = "default_remove")]
+    pub remove: String,
     /// Where `hop new` puts a worktree ({slug}: the branch as a folder name).
     /// Default: next to the repo, `<repo folder>-{slug}`.
     pub worktrees: Option<String>,
     /// What new branches start from. Default: origin's default branch.
     pub base: Option<String>,
+}
+
+fn default_remove() -> String {
+    "git worktree remove {force} {path}".into()
 }
 
 fn default_new() -> String {

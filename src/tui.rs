@@ -51,6 +51,7 @@ enum Act {
     Shell,
     New,
     Add,
+    Remove,
     Open,
     OpenLocal,
     DropOrphans,
@@ -76,6 +77,7 @@ const BAR: [&[(&str, &str, Act)]; 2] = [
     &[
         ("n", "new tree", Act::New),
         ("a", "add site", Act::Add),
+        ("x", "remove tree", Act::Remove),
         ("o", "open", Act::Open),
         ("O", ".test", Act::OpenLocal),
         ("X", "drop orphan dbs", Act::DropOrphans),
@@ -104,6 +106,7 @@ struct Entry {
 }
 
 enum Pending {
+    Remove(usize, bool),
     Refresh(usize),
     Share(usize),
     Drop(Vec<String>),
@@ -325,6 +328,7 @@ impl App {
             KeyCode::Char('t') => Act::Shell,
             KeyCode::Char('n') => Act::New,
             KeyCode::Char('a') => Act::Add,
+            KeyCode::Char('x') | KeyCode::Delete => Act::Remove,
             KeyCode::Char('o') => Act::Open,
             KeyCode::Char('O') => Act::OpenLocal,
             KeyCode::Char('X') => Act::DropOrphans,
@@ -499,6 +503,27 @@ impl App {
             }
             _ if self.rows.is_empty() => {}
             Act::Switch => self.switch(self.sel),
+            Act::Remove => {
+                let site = self.site();
+                let tree = self.rows[self.sel].tree.clone();
+                if tree.is_main {
+                    self.msg = (format!("{} is the main checkout; hop does not remove it", tree.label()), Color::Yellow);
+                } else {
+                    let trees: Vec<Tree> = self.rows.iter().map(|r| r.tree.clone()).collect();
+                    let r = crate::removal(&self.cfg, &site, &trees, &tree);
+                    let mut text = format!("Remove the worktree {} ({})?\n{}\n\n· its branch stays", tree.label(), tree.branch_label(), tilde(&tree.root));
+                    if r.serves {
+                        text += &format!("\n· {}.{} serves it: it switches to the main tree first", site.name, self.cfg.tld);
+                    }
+                    if let Some(d) = &r.db {
+                        text += &format!("\n· drops its database {d}");
+                    }
+                    if r.changes > 0 {
+                        text += &format!("\n· ⚠ it has {} uncommitted change(s): they are lost", r.changes);
+                    }
+                    self.modal = Some(Modal::Confirm { text, then: Pending::Remove(self.sel, r.changes > 0) });
+                }
+            }
             Act::Main => {
                 if let Some(i) = self.rows.iter().position(|r| r.tree.is_main) {
                     self.sel = i;
@@ -575,6 +600,16 @@ impl App {
     /// Yes on the open dialog.
     fn confirm(&mut self, term: &mut DefaultTerminal) -> Result<()> {
         match self.modal.take() {
+            Some(Modal::Confirm { then: Pending::Remove(i, force), .. }) => {
+                let site = self.site();
+                let trees: Vec<Tree> = self.rows.iter().map(|r| r.tree.clone()).collect();
+                let tree = trees[i].clone();
+                self.msg = match crate::remove(&self.cfg, &site, &trees, &tree, force, false) {
+                    Ok(done) => (done.join(" · "), Color::Green),
+                    Err(e) => (format!("{e:#}"), Color::Red),
+                };
+                self.load();
+            }
             Some(Modal::Confirm { then: Pending::Refresh(i), .. }) => {
                 self.sel = i;
                 self.with_tree(term, true, |site, main, tree| db::isolate(site, main, tree, true).map(|_| ()))?;

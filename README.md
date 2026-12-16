@@ -15,7 +15,7 @@ If your agents work in worktrees and you test in the browser through a fixed hos
 │    fix-invoices       agent/fix-invoices         ✗   ✗      ✗    ✗    –     –    1 day       │
 └─────────────────────────────────────────────────────────────────────────────────────────┘
  ⏎ switch m main s setup e env d deps b build i own db I share db f fork t shell
- n new tree a add site o open O .test X drop orphan dbs r refresh ⇥ site q quit
+ n new tree a add site x remove tree o open O .test X drop orphan dbs r refresh ⇥ site q quit
 ```
 
 The TUI opens on the site and worktree of the folder you start it in. It works with the mouse too: the wheel scrolls, a double-click switches, and the tabs and every bottom-bar item are buttons.
@@ -79,11 +79,12 @@ git_app    = "Fork"   # the app `f` / `hop fork` opens a worktree in (open -a <g
 [[site]]
 # …
 new       = "git worktree add --no-track -b {branch} {path} {base}"   # how `hop new` makes a worktree
+remove    = "git worktree remove {force} {path}"   # how `hop rm` / x removes one ({force}: --force when you agreed to lose changes)
 worktrees = "~/Code/shop-{slug}"   # where; default next to the repo, <repo folder>-{slug}
 base      = "origin/main"          # what new branches start from; default origin's default branch
 ```
 
-With GitButler, use `new = "but -C {repo} worktree new {branch} -A {base}"`. hop finds the new worktree by its branch, wherever the command put it.
+With GitButler, use `new = "but -C {repo} worktree new {branch} -A {base}"` and `remove = "but -C {repo} worktree remove {force} {path}"`. hop finds the new worktree by its branch, wherever the command put it.
 
 ## Use
 
@@ -96,6 +97,7 @@ hop shop checkout -s -i  # set it up and give it its own database first, then sw
 hop ls                   # what every site serves, and what each worktree is missing
 
 hop new shop fix-login -i --switch   # new worktree on a new branch, set up, own database, served
+hop rm  shop fix-login               # remove it (branch kept), drop its database, serve main if it was served
 
 hop setup [site] [tree]  # copy config + clone/install dependencies + build assets
 hop env   [site] [tree]  # copy the gitignored config from the main tree (never overwrites)

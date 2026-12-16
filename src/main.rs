@@ -26,6 +26,9 @@ hop: point a Herd site at any git worktree of its repo
                             folder, Herd link, install/build commands and database keys
   hop new <site> <branch>   make a worktree on a new branch and set it up
                             (--from <base>, --no-setup, -i own database, --switch)
+  hop rm  <site> <tree>     remove a worktree (its branch stays) and drop its own database;
+                            serves main first if the site serves it. --force when it has
+                            uncommitted changes (they are lost), --keep-db, -y skips the question
 
   hop setup [site] [tree]   copy config, clone + install dependencies, build assets
   hop env   [site] [tree]   copy the gitignored config (.env…) from the main tree
@@ -78,6 +81,8 @@ struct Opts {
     yes: bool,
     refresh: bool,
     keep: bool,
+    keep_db: bool,
+    force: bool,
     no_setup: bool,
     switch: bool,
     from: Option<String>,
@@ -100,6 +105,8 @@ fn run() -> Result<()> {
         yes: take(&mut args, &["-y", "--yes"]),
         refresh: take(&mut args, &["--refresh"]),
         keep: take(&mut args, &["--keep"]),
+        keep_db: take(&mut args, &["--keep-db"]),
+        force: take(&mut args, &["--force"]),
         no_setup: take(&mut args, &["--no-setup"]),
         switch: take(&mut args, &["--switch"]),
     };
@@ -160,6 +167,13 @@ fn run() -> Result<()> {
         }
         ["new", site, branch] => new_cli(&cfg, cfg.site(site)?, branch, &o),
         ["new", ..] => bail!("usage: hop new <site> <branch> [--from <base>] [--no-setup] [-i] [--switch]"),
+        ["rm" | "remove", site, tree] => {
+            let site = cfg.site(site)?;
+            let trees = trees::list(site)?;
+            let i = index(&trees, trees::find(site, &trees, tree)?);
+            rm_cli(&cfg, site, &trees, i, &o)
+        }
+        ["rm" | "remove", ..] => bail!("usage: hop rm <site> <tree> [--force] [--keep-db] [-y]"),
         ["." | "here"] => {
             let (site, trees, i) = here(&cfg)?;
             switch_cli(&cfg, site, &trees, i, &o)
@@ -196,6 +210,74 @@ fn add_cli(cfg: &Config, dir: &std::path::Path, yes: bool) -> Result<bool> {
     let p = detect::append(&d)?;
     println!("added {} to {}. Edit the file to change it; `hop` opens it in the TUI.", d.name, tilde(&p));
     Ok(true)
+}
+
+/// What removing a tree involves, for the question before it.
+pub struct Removal {
+    pub serves: bool,
+    pub db: Option<String>,
+    pub changes: usize,
+}
+
+pub fn removal(cfg: &Config, site: &Site, trees: &[Tree], tree: &Tree) -> Removal {
+    let serves = tree.app.as_deref().is_some_and(|a| herd::serves(cfg, site, a));
+    let db = main_tree(trees)
+        .ok()
+        .and_then(|m| db::Db::new(site, m).ok().flatten())
+        .and_then(|d| d.of(site, tree).filter(|n| d.is_fork(n)));
+    Removal { serves, db, changes: trees::info(site, tree).changes }
+}
+
+/// Removes the tree: serves main first if needed, runs the site's `remove` command, then drops
+/// the tree's own database (after the removal worked). Returns what it did.
+pub fn remove(cfg: &Config, site: &Site, trees: &[Tree], tree: &Tree, force: bool, keep_db: bool) -> Result<Vec<String>> {
+    let r = removal(cfg, site, trees, tree);
+    let main = main_tree(trees)?;
+    let mut done = vec![];
+    if r.serves {
+        switch(cfg, site, main)?;
+        done.push(format!("{}.{} serves {} again", site.name, cfg.tld, main.label()));
+    }
+    actions::remove_tree(site, tree, force)?;
+    done.push(format!("removed {} (branch {} kept)", tilde(&tree.root), tree.branch_label()));
+    if let (Some(name), false) = (&r.db, keep_db) {
+        let d = db::Db::new(site, main)?.context("no [site.db]")?;
+        d.connect()?.drop_db(name)?;
+        done.push(format!("dropped {name}"));
+    }
+    Ok(done)
+}
+
+fn rm_cli(cfg: &Config, site: &Site, trees: &[Tree], i: usize, o: &Opts) -> Result<()> {
+    let tree = &trees[i];
+    if tree.is_main {
+        bail!("{} is the main checkout; hop does not remove it", tree.label());
+    }
+    let r = removal(cfg, site, trees, tree);
+    if r.changes > 0 && !o.force {
+        bail!(
+            "{} has {} uncommitted change(s); `--force` removes it anyway and they are lost",
+            tree.label(),
+            r.changes
+        );
+    }
+    println!("remove {} ({}), keeping its branch", tilde(&tree.root), tree.branch_label());
+    if r.serves {
+        println!("  {}.{} serves it: switches to the main tree first", site.name, cfg.tld);
+    }
+    if let Some(d) = &r.db {
+        println!("  {}", if o.keep_db { format!("keeps its database {d}") } else { format!("drops its database {d}") });
+    }
+    if r.changes > 0 {
+        println!("  {}", actions::paint("31", &format!("loses {} uncommitted change(s)", r.changes)));
+    }
+    if !o.yes && !doctor::ask("Go ahead?") {
+        return Ok(());
+    }
+    for line in remove(cfg, site, trees, tree, r.changes > 0, o.keep_db)? {
+        println!("{line}");
+    }
+    Ok(())
 }
 
 fn new_cli(cfg: &Config, site: &Site, branch: &str, o: &Opts) -> Result<()> {

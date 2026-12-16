@@ -178,6 +178,27 @@ pub fn default_base(site: &Site) -> Option<String> {
     })
 }
 
+/// Runs the site's `remove` command for the tree; output captured, so it works inside the TUI.
+pub fn remove_tree(site: &Site, tree: &Tree, force: bool) -> Result<()> {
+    if tree.is_main {
+        bail!("{} is the main checkout; hop does not remove it", tree.label());
+    }
+    let repo = site.repo_path();
+    let cmd = site
+        .remove
+        .replace("{repo}", &sq(&repo.to_string_lossy()))
+        .replace("{path}", &sq(&tree.root.to_string_lossy()))
+        .replace("{branch}", &sq(tree.branch.as_deref().unwrap_or("")))
+        .replace("{force}", if force { "--force" } else { "" });
+    let out = Command::new("/bin/sh").arg("-c").arg(&cmd).current_dir(&repo).output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let msg = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout).into_owned() } else { err.into_owned() };
+        bail!("`{cmd}` failed: {}", msg.trim());
+    }
+    Ok(())
+}
+
 /// Makes a worktree on a new branch with the site's `new` command, and returns it.
 pub fn new_tree(site: &Site, branch: &str, base: Option<&str>) -> Result<Tree> {
     let branch = branch.trim();
